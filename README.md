@@ -75,29 +75,29 @@ in the repo; the build copies them into the index, queries read the copies in `i
 
 ## 4. Our results
 
-500 queries per set, 40 query sets: q1234, q5, q777, seven random seeds and 30 more sets
-(seeds 1001 to 1030) made the same way as the course's query generator, with exact top-10
-ground truth. AWS c7i.48xlarge, warm OS cache, one process per query set (40 at a time,
-one core each) running the 7 widths in a row. Recall is per query set; the cost column is
-for q1234.
+500 queries per set, 60 query sets: q1234, q5, q777, seven random seeds and 50 more sets
+(seeds 1001 to 1030 and 2001 to 2020) made the same way as the course's query generator,
+with exact top-10 ground truth. AWS c7i.48xlarge, warm OS cache, one process per query set
+(60 at a time, one core each) running the 7 widths in a row (`tools/evaluate.py`). Recall is
+per query set; the cost column is for q1234.
 
-| L | recall@10 (q1234) | min recall (40 sets) | mean recall (40 sets) | cost / query (q1234) | slowest query (40 sets) | peak memory (40 sets) |
+| L | recall@10 (q1234) | min recall (60 sets) | mean recall (60 sets) | cost / query (q1234) | slowest query (60 sets) | peak memory (60 sets) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 136 | 0.8216 | 0.7886 | 0.8152 | 33,492 | 0.04 s | 38 MB |
-| 216 | 0.8800 | 0.8394 | 0.8666 | 41,987 | 0.04 s | 38 MB |
-| 360 | 0.9208 | 0.8824 | 0.9098 | 58,040 | 0.07 s | 38 MB |
-| 1000 | 0.9610 | 0.9484 | 0.9604 | 97,021 | 0.14 s | 39 MB |
-| 2400 | 0.9854 | 0.9778 | 0.9835 | 166,357 | 0.32 s | 42 MB |
-| 9000 | 0.9958 | 0.9886 | 0.9923 | 305,767 | 0.53 s | 49 MB |
-| 22000 | 0.9962 | 0.9926 | 0.9950 | 459,128 | 0.43 s | 52 MB |
+| 136 | 0.8196 | 0.7868 | 0.8155 | 33,483 | 0.04 s | 38 MB |
+| 216 | 0.8812 | 0.8394 | 0.8678 | 42,028 | 0.05 s | 40 MB |
+| 360 | 0.9208 | 0.8824 | 0.9109 | 58,023 | 0.08 s | 40 MB |
+| 1000 | 0.9610 | 0.9484 | 0.9605 | 97,040 | 0.15 s | 43 MB |
+| 2400 | 0.9854 | 0.9778 | 0.9840 | 166,449 | 0.35 s | 47 MB |
+| 9000 | 0.9958 | 0.9876 | 0.9926 | 305,734 | 0.57 s | 57 MB |
+| 22000 | 0.9962 | 0.9926 | 0.9951 | 459,117 | 0.40 s | 61 MB |
 
-**Score on q1234: 48.76.** Over the 40 query sets the score is 48.66 to 50.40 (mean 48.97).
-Every recall target (0.75 to 0.99) is reached on every one of the 40 sets by one of the 7 widths.
+**Score on q1234: 48.76.** Over the 60 query sets the score is 48.61 to 50.40 (mean 48.94).
+Every recall target (0.75 to 0.99) is reached on every one of the 60 sets by one of the 7 widths.
 
-- **Widths are picked for other query sets too:** the 6 lower widths give the lowest mean score over the 40 sets, counting a set that misses a target at one width at the next width that reaches it (as the evaluator does). The last width is picked for safety: at `22000` the lowest recall over the 40 sets is 0.9926 and the mean is 3.6 standard deviations above 0.99.
-- **Time limit:** a query's graph walk stops when its cost (bytes read + distance work, the evaluator's formula) reaches 1,000,000 (`WALK_COST_CAP`). Time follows cost closely, so this caps the time of the hardest queries on any CPU. The slowest query we saw at the final widths was 0.53 s. As a safety net the walk also stops at 2.0 s and the query returns its best answer. Simulating a CPU 5x slower than c7i (time limits divided by 5), some `9000` and `22000` queries reach that stop: mean score 49.00 over the 40 sets, slowest query about 2.1 s, no target missed.
+- **Widths are picked for other query sets too:** the 6 lower widths give the lowest mean score over the 40 sets used for tuning (all but seeds 2001 to 2020), counting a set that misses a target at one width at the next width that reaches it (as the evaluator does). The last width is picked for safety: at `22000` the lowest recall over the 60 sets is 0.9926 and the mean is 3.7 standard deviations above 0.99.
+- **Time limit:** a query's graph walk stops when its cost (bytes read + distance work, the evaluator's formula) reaches 1,000,000 (`WALK_COST_CAP`). Time follows cost closely, so this caps the time of the hardest queries on any CPU. The slowest query we saw at the final widths was 0.57 s. As a safety net the walk also stops at 2.0 s and the query returns its best answer. Simulating a CPU 5x slower than c7i (time limits divided by 5), some `9000` and `22000` queries reach that stop: mean score 48.95 over the 60 sets, slowest query about 2.1 s, no target missed.
 - **No caching:** every query reads what it needs from disk. Nothing is kept on `self` besides the paths.
-- **Not re-measured for this index:** build time and build peak memory. The index is the previous graph/PQ build pipeline plus the repack step in `vec_db.py`; a from-scratch rebuild has not been re-run.
+- **Built from scratch:** this index was built from the database by the code in this repo (`tools/build_index.py`, which runs the build stages of `vec_db.py` in parallel on up to 64 cores) on AWS c7i.48xlarge in 33 minutes. Builds on two separate c7i.48xlarge machines gave byte-identical files.
 
 ## Files
 

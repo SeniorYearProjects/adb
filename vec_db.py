@@ -1,68 +1,64 @@
 """
-vec_db.py -- ADB project, semantic search over 20M x 64-d vectors.
+vec_db.py -- ADB project: top-10 cosine search over 20M x 64-d vectors.
 
-Index = a proximity graph on disk (Vamana style pruning, max 48 neighbours)
-searched with 16-byte PQ codes, then the best candidates are re-scored with a
-second (residual) PQ code, int8 copies and finally the exact float32 rows.
+The index is a proximity graph on disk: every vector has up to 48
+neighbours and a 16-byte navigation code (product quantization, PQ).
 
-The 2nd parameter of retrieve_one / retrieve is the search width L (size of
-the candidate list during the graph walk). Bigger L = better recall, more cost.
+A query (VecDB.retrieve_one) runs four steps:
+  1. Read meta.bin: codebook, scales and 32 entry points, in one small read.
+  2. Graph walk: best-first search from the best entry points, scoring
+     vectors with their navigation codes. A learned stop model ends the walk
+     once more steps are unlikely to change the top 10.
+  3. Refine: the best candidates get a residual code (2 bits per dimension)
+     added to their score.
+  4. Rerank: candidates near the top-10 boundary are scored again with int8
+     copies, then int8 + residual (has an error bound), then the exact
+     float32 rows, until the top 10 is certain.
 
-Every query opens its own reader and reads everything it needs from disk,
-nothing is kept between queries (see DiskReader).
+The 2nd parameter of retrieve_one / retrieve is the search width L: how many
+candidates the walk keeps. Bigger L = better recall, more cost.
+
+Every query opens its own DiskReader and reads everything it needs from
+disk; nothing is kept between queries.
 
 Cost model (from the project document):
     cost = bytes_read + C * dist_bytes / 256,  C = 100
+
+The index is built by build_index() (see "Index building" below).
 """
 
 import heapq
-import itertools
 import json
-from bisect import bisect_right
 import math
 import os
 import shutil
 import time
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, List, Tuple
 
 import numpy as np
 
-DIMENSION = 64                                   # embedding size
+DIMENSION = 64                                           # embedding size
 FLOAT32_ELEMENT_SIZE = np.dtype(np.float32).itemsize     # 4 bytes
 ROW_BYTES = DIMENSION * FLOAT32_ELEMENT_SIZE             # 256 bytes per stored vector
 
+C = 100                     # cost model: exchange rate between computation and bytes
+FLOAT32_VECTOR_BYTES = 256  # 64 * 4
+
 # ---- index files (all inside the index folder) ----
-HEADER_FILE = "header.bin"
-NAV_CODEBOOK_FILE = "nav_codebook.i8"     # int8 centroids + float16 scale per subspace
-REF_CODEBOOK_FILE = "ref_codebook.i8"
-ENTRIES_FILE = "entries.bin"              # ids, first code halves, second code halves
-ENTRY_GROUPS_FILE = "entry_groups.bin"    # start of each entry's leaf group (+ end)
-ENTRY_LEAVES_FILE = "entry_leaves.bin"    # leaf medoids, same layout as ENTRIES_FILE
-ENTRIES_Q_FILE = "entries_q.bin"          # ids, then the codes split in 4-byte blocks
-ENTRY_LEAVES_Q_FILE = "entry_leaves_q.bin"
-ENTRIES_B_FILE = "entries_b.bin"          # ids, then the codes split in 1-byte blocks
-ENTRY_LEAVES_B_FILE = "entry_leaves_b.bin"
-ADJ_SLOTS_FILE = "adj_slots.bin"          # 128 bytes per vector: length byte + coded list
-ID_MAP_FILE = "id_map.u32"                # internal id -> database row
-NAV_CODES_FILE = "nav_codes.u8"
-REF_CODES_FILE = "ref_codes.u8"
-SQ8_FILE = "sq8.i8"                       # int8 copy of every vector
-SQ8_SCALE_FILE = "sq8_scale.f32"          # one scale per dimension
-SQ8R_FILE = "sq8r.i8"                     # int8 residual of the int8 copy (-128 first = bad row)
-SQ8R_SCALE_FILE = "sq8r_scale.f32"
-STOP_MODEL_FILE = "stop_model.bin"        # learned stop for wide searches
-NARROW_STOP_FILE = "stop_model_narrow.bin"  # learned stop for narrow searches
-BUILD_INFO_FILE = "build_info.json"       # just for us, queries never read it
+HEADER_FILE = "header.bin"                # sizes; only used to find and check the index
 META_FILE = "meta.bin"                    # everything a query needs up front, one read
-REF2_FILE = "ref_sq2.u8"                  # residual: 2 bits per dimension, gaussian levels
-SQ8H_FILE = "sq8h.i8"                     # int8 copy, float16 scale per dimension (in meta)
-SQ8RH_FILE = "sq8rh.i8"                   # its residual layer (scale / 254)
-STOP_SMALL_FILE = "stop_narrow_small.bin" # first 16 trees of the narrow stop model
-META_MAGIC = 0x32424D54
-META_MAGIC4 = 0x34424D54                  # same, navigation codebook stored as int4
-GAUSS_LEVELS = np.array([-1.510, -0.4528, 0.4528, 1.510])   # Lloyd-Max, 4 levels, N(0,1)
-ADJ_FILE = "adj.i32"                      # plain padded lists, only used while building
+ADJ_SLOTS_FILE = "adj_slots.bin"          # 128 bytes per vector: length byte + coded neighbour list
+ID_MAP_FILE = "id_map.u32"                # index id -> database row
+NAV_CODES_FILE = "nav_codes.u8"           # navigation code: 32 x 4 bits = 16 bytes per vector
+RESIDUAL_FILE = "ref_sq2.u8"              # residual code: 2 bits per dimension = 16 bytes per vector
+INT8_FILE = "sq8h.i8"                     # int8 copy of every vector (scale per dimension in meta.bin)
+INT8_RESIDUAL_FILE = "sq8rh.i8"           # what the int8 copy misses, in steps of scale / 254
+STOP_MODEL_FILE = "stop_model.bin"        # learned stop for wide searches
+SMALL_STOP_FILE = "stop_narrow_small.bin" # learned stop for narrow searches (first 16 trees of the next one)
+NARROW_STOP_FILE = "stop_model_narrow.bin"  # in the repo, not in the index; the build cuts it down
+BUILD_INFO_FILE = "build_info.json"       # build report, queries never read it
 
 # A file over the Git LFS size limit (2 GB) is stored as <name>.part000,
 # <name>.part001, ... and DiskReader reads the parts as one file.
@@ -70,74 +66,51 @@ PART_SUFFIX = ".part"
 REPO_INDEX_DIR = "index"                  # index folder inside the repo (Git LFS)
 LFS_POINTER = b"version https://git-lfs"
 
+# header.bin: 11 int32 (magic, rows, dim, degree, nav_m, nav_bits, ref_m,
+# ref_bits, entries, id bits, leaves), then two dimension orders as uint8,
+# then the code length of every gap class
 INDEX_MAGIC = 0x43505247                  # "GRPC"
-# header: 11 int32 (magic, rows, dim, degree, nav_m, nav_bits, ref_m, ref_bits,
-# entries, id bits, leaves), then the two dim permutations as uint8, then the
-# code length of every gap class
 HEADER_FIELDS = 11
-GAP_CLASSES = 26          # class c = gaps in [2^(c-1), 2^c)
+META_MAGIC = 0x32424D54
+
+NAV_M = 32                                # navigation code: 32 sub-spaces of 2 dimensions
+NAV_BITS = 4                              # 16 centroids per sub-space
+NAV_BYTES = NAV_M * NAV_BITS // 8         # 16
+NAV_CB_BYTES = 32 * 16 * 2 + 2 * 32       # int8 centroids + float16 scale per sub-space
+RESIDUAL_BYTES = 16
+GAUSS_LEVELS = np.array([-1.510, -0.4528, 0.4528, 1.510])   # Lloyd-Max, 4 levels, N(0,1)
+
+# Neighbour lists are stored as gaps between sorted ids with a prefix code
+# per gap class (class c = gaps in [2^(c-1), 2^c)).
+GAP_CLASSES = 26
 GAP_CODE_MAX = 12         # longest class code in bits
 ADJ_SLOT_BYTES = 128
-ID_BYTES = 4
-ANISO_ETA = 8.0           # extra weight of PQ error along the vector direction
 
-# ---- query settings ----
-SEED_ENTRIES = 8          # best entries we start from
-DEEP_WIDTH = 1 << 30     # bottom2: narrow mode (small entry table + small stop model) at every width
-DEEP_GROUPS = 4           # wide: leaf groups of the 4 best entries are scored
-NARROW_GROUPS = 2         # narrow: only 2
-DEEP_SEEDS = 8            # best leaf medoids that also start the walk
-ENTRY_RESCORE = 32        # narrow: entries / leaves scored with the whole code
-LEAF_RESCORE = 16
-WIDE_RESCORE = (64, 32)   # same for wide searches
-RANK_QUARTERS = 1         # 4-byte blocks used for the first ranking (wide)
-REFINE_FACTOR = 1.5       # at most 1.5 * L candidates get the refinement code
-REFINE_FACTOR_NARROW = 1.5   # rf25 off (it did not stack)
-RF_NARROW_WIDTH = 200
-REFINE_MARGIN = 0.12      # ... and only those this close to the k-th score
-REFINE_MARGIN_NARROW = 0.10
-# Continuous adaptivity at L >= 1000 only (0.95/0.98/0.99 picks).
-# All three knobs are linear clips of the 10th navigation score s10, computed
-# at query time from the walk (no cache, no extra IO). Replaces the adp.py
-# step (m=0.09 if s10>0.77 else 0.12). Simulated on all 500 q1234 + q5, with
-# q777 as a holdout. Form: y = clip(Y0 - SLOPE * (s10 - X0), LO, HI).
-#
-#   refine margin  m(s10)  = clip(0.12 - 0.30*(s10-0.70), 0.08, 0.12)
-#   n_refine cap   cap(s10)= clip(1500 - 2000*(s10-0.77), 700, 2500)
-#   rerank margin  rm(s10) = clip(0.02 - 0.03*(s10-0.84), 0.016, 0.02)
-#
-# An int8-count cap was also tried; needed_icap max is 343 (p99 ~90) so a
-# useful cap drops official true hits. Left unused. Do not apply any of this
-# below L=1000 — mid-narrow q5 slack is already tighter than +0.003.
-ADP2_WIDTH = 1000
-ADP2_M_X0, ADP2_M_Y0, ADP2_M_SLOPE = 0.70, 0.12, 0.30
-ADP2_M_LO, ADP2_M_HI = 0.08, 0.12
-ADP2_C_X0, ADP2_C_Y0, ADP2_C_SLOPE = 0.77, 1500.0, 2000.0
-ADP2_C_LO, ADP2_C_HI = 700.0, 2500.0
-ADP2_R_X0, ADP2_R_Y0, ADP2_R_SLOPE = 0.84, 0.02, 0.03
-ADP2_R_LO, ADP2_R_HI = 0.016, 0.02
-LATE_REFINE = 1000        # candidates refined when the walk ran out of time
-RERANK_MARGIN = 0.02      # error we allow for a refined score
-RERANK_MARGIN_NARROW = 0.010
-SQ8_MARGIN = 0.005        # error we allow for an int8 score
-FINE_SLACK = 1e-6         # float rounding on top of the residual bound
+# ---- query settings (tuned on dev query sets) ----
+SEED_ENTRIES = 8          # the walk starts from the 8 best entry points (+ the root)
+WIDE_FROM = 640           # searches with L >= 640 are "wide": other read stages, wide stop model
 
-# Staged code reads: once L vectors are scored, a new neighbour's code is read
-# most-varying bytes first. After each test we drop it if
-#   (sum so far) + mean(rest) + z * std(rest) < L-th best score.
-WIDE_STAGE_WIDTH = 640    # bottom4 variant: wide mode from 640 (was 1024)
-WIDE_FROM = WIDE_STAGE_WIDTH
-FINE_STAGE_MAX = 4096     # from here bytes are read in groups of STAGE_GROUP
-STAGE_GROUP = 4
-STAGE_BYTES = (4, 8, 12)
+# Staged code reads. Once the candidate list is full, a new neighbour's code
+# is read a few bytes at a time, the bytes that vary most for this query
+# first. After each step it is dropped if
+#   (score so far) + mean(rest) + z * std(rest) < L-th best score.
+STAGE_GROUP = 4           # from L = 4096 bytes are ranked in groups of 4
+FINE_STAGE_MAX = 4096
+STAGE_BYTES_NARROW = (4, 5, 6, 7, 8, 9, 10, 11, 12)      # L < 640: bytes read after each step
+STAGE_Z_NARROW = (4.7, 4.425, 4.15, 3.875, 3.6, 3.325, 3.05, 2.775, 2.5)
+STAGE_BYTES_MID = (4, 5, 6, 7, 8, 9, 10, 11, 12)         # 640 <= L < 4096
+STAGE_Z_MID = (4.0, 3.8125, 3.625, 3.4375, 3.25, 3.125, 3.0, 2.875, 2.75)
+STAGE_BYTES_WIDE = (4, 8, 12)                             # L >= 4096
 STAGE_Z_WIDE = (4.0, 3.25, 2.75)
+
 # Parent-conditioned staged reads: a neighbour u of the expanded node v is
 # close to v, so the bytes of u's code we have not read yet are predicted from
 # v's code at those bytes. After k bytes (most varying for this query first):
 #   rest(u) <= sd_k * (A + B * vrest_k / sd_k + C * mu_k / sd_k + z * S)
 # mu_k / sd_k: mean / spread of the unread bytes over all 256 values of each
 # byte, vrest_k: what v's code scores on the unread bytes. Fitted (least
-# squares) on walks over a 2M sample (dev queries only).
+# squares) on walks over a 2M sample (dev queries only). One row (A, B, C, S)
+# per k = 1..15.
 PARENT_FIT = (
     (-0.684, 0.772, 0.74, 0.736), (-0.642, 0.759, 0.798, 0.764), (-0.514, 0.727, 0.838, 0.773),
     (-0.392, 0.698, 0.822, 0.774), (-0.296, 0.68, 0.82, 0.767), (-0.228, 0.667, 0.792, 0.76),
@@ -146,45 +119,50 @@ PARENT_FIT = (
     (0.038, 0.562, 0.602, 0.743), (0.034, 0.546, 0.605, 0.738), (0.017, 0.569, 0.463, 0.738))
 PARENT_STAGES = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 PARENT_Z = 2.0
-USE_PARENT = True
-BAR_FRAC = 1.0            # staged reads drop what can't reach the top BAR_FRAC * L
-STAGE_BYTES_NARROW = (4, 5, 6, 7, 8, 9, 10, 11, 12)
-STAGE_Z = (4.7, 4.425, 4.15, 3.875, 3.6, 3.325, 3.05, 2.775, 2.5)
-STAGE_BYTES_FINE_WIDE = (4, 5, 6, 7, 8, 9, 10, 11, 12)
-STAGE_Z_FINE_WIDE = (4.0, 3.8125, 3.625, 3.4375, 3.25, 3.125, 3.0, 2.875, 2.75)
 
-# Learned stop (boosted trees, see read_stop_model). Every STOP_EVERY pops the
-# model says how sure it is that stopping now loses nothing.
-STOP_MODEL_WIDTH = 1024   # merge: wide stop model (stop_model.bin) from this width
-STOP_EVERY = 32
-STOP_MISS = 0.08          # allowed miss at L = 1024, shrinks as 1/L
-STOP_MISS_EXP = 1.0
-NARROW_STOP_MISS = 0.05
-NARROW_STOP_EVERY = 16
-STOP_TUNE_MAX_WIDTH = 400
-NARROW_STOP_EVERY_LOW = 8  # more frequent stop checks at L<=400 only; miss formula unchanged
-# Confirm-tail stop, same rule as stop20M / stop20Mw640. Only at L >= 4500.
+# Learned stop (boosted trees, see read_stop_model). Every few steps the
+# model says how sure it is that stopping now loses nothing; the walk stops
+# when that is above log((1 - miss) / miss).
+STOP_MIN_WIDTH = 64       # searches below this width never stop early
+STOP_MODEL_WIDTH = 1024   # wide model: allowed miss is STOP_MISS at L = 1024 ...
+STOP_MISS = 0.08
+STOP_MISS_EXP = 1.0       # ... and shrinks as 1 / L
+STOP_EVERY = 32           # wide model: checked every 32 steps
+SMALL_STOP_MISS = 0.15    # narrow model: allowed miss up to L = 200 ...
+SMALL_STOP_REF = 200
+SMALL_STOP_EXP = 0.6      # ... then shrinks as (200 / L) ^ 0.6
+NARROW_STOP_EVERY = 16    # narrow model: checked every 16 steps ...
+NARROW_STOP_EVERY_LOW = 8
+STOP_TUNE_MAX_WIDTH = 400  # ... every 8 steps up to L = 400
+# Also stop once the top 10 has not changed for 20% of L steps (L >= 4500).
 EARLY_STOP_MIN = 4500
 EARLY_PATIENCE_FRAC = 0.20
-SKIP_STOP = False
-NEW_LAYOUT = True
-STOP_MIN_WIDTH = 64       # narrow searches below this width never stop early
-SMALL_STOP_MISS = 0.15
-SMALL_STOP_REF = 200      # above this width the allowed miss shrinks
-SMALL_STOP_EXP = 0.6
-ROOT_ONLY = False
-# time budget of one query (the limit is 3 s): walk, cheap finish, hard stop
+
+# Refinement and rerank. Only candidates this close to the 10th best score
+# are re-scored; the rest are clearly in or clearly out.
+REFINE_FACTOR = 1.5       # at most 1.5 * L candidates get the residual code
+REFINE_MARGIN = 0.10      # ... and only those this close to the 10th score
+RERANK_MARGIN = 0.010     # error we allow for a refined score
+INT8_MARGIN = 0.005       # error we allow for an int8 score
+FINE_SLACK = 1e-6         # float rounding on top of the int8 + residual error bound
+LATE_REFINE = 1000        # candidates refined when the walk ran out of time
+# From L = 1000 the three numbers below follow the query: each is a clipped
+# line of the 10th navigation score s10,
+#   y = clip(y0 - slope * (s10 - x0), lo, hi)      given as (x0, y0, slope, lo, hi)
+# Fitted on q1234 + q5, checked on q777.
+ADAPTIVE_FROM = 1000
+REFINE_MARGIN_LINE = (0.70, 0.12, 0.30, 0.08, 0.12)
+REFINE_CAP_LINE = (0.77, 1500.0, 2000.0, 700.0, 2500.0)   # max candidates refined
+RERANK_MARGIN_LINE = (0.84, 0.02, 0.03, 0.016, 0.02)
+
+# Time budget of one query (the limit is 3 s): the walk stops at 2.0 s, the
+# refinement and rerank are cut short after 2.3 s.
 WALK_SECONDS = 2.0
 FINISH_SECONDS = 2.3
-HARD_SECONDS = 2.8
-# the walk ends once the query's cost reaches this (0 = no cap). Query time
-# follows its cost, so this bounds the time the same way on any CPU and the
-# clock deadline above is only a safety net
+# The walk also ends once the query's cost reaches this. Query time follows
+# its cost, so this bounds the time the same way on any CPU and the clock
+# deadline above is only a safety net.
 WALK_COST_CAP = 1_000_000
-N_LEAD_NARROW = 4
-N_ENTRIES_USED = 0
-SKIP_REF = False
-SKIP_RESID = False
 
 
 class VecDB:
@@ -262,13 +240,10 @@ class VecDB:
         if norm > 0:
             q = q / norm
 
-        # time budget is local to this call: 2.0 s for the walk, a little
-        # more to finish a cheap rerank, hard stop well before the 3 s limit
-        # (the margin is for disks slower than the one we measured on)
+        # the time budget is local to this call
         started = time.perf_counter()
         deadline = started + WALK_SECONDS
         finish_by = started + FINISH_SECONDS
-        hard_stop = started + HARD_SECONDS
         if stopped is not None:
             stopped[0] = False
 
@@ -276,40 +251,36 @@ class VecDB:
         reader = DiskReader()
         try:
             result, dist_bytes = self._search(
-                reader, q, int(search_width), int(top_k),
-                deadline, finish_by, hard_stop, stopped)
+                reader, q, int(search_width), int(top_k), deadline, finish_by, stopped)
         finally:
             reader.close()
         return result, int(reader.bytes_read), int(dist_bytes)
 
-    def _search(self, reader, q, search_width, top_k, deadline, finish_by, hard_stop, stopped):
+    def _search(self, reader, q, search_width, top_k, deadline, finish_by, stopped):
         index_dir = self._index_dir()
         width = max(search_width, top_k, 1)
-        if NEW_LAYOUT:
-            hdr, meta_dist = read_meta(reader, index_dir)
-        else:
-            hdr, meta_dist = read_header(reader, index_dir), 0
 
-        # steps 1+2: entry points and the graph walk (navigation codes)
-        ids, scores, dist_bytes = graph_walk(
-            reader, index_dir, q, width, top_k, hdr, deadline, stopped)
-        dist_bytes += meta_dist
+        # step 1: the meta file
+        hdr, dist_bytes = read_meta(reader, index_dir)
 
-        # 10th nav score, shared by refine_set and the rerank-margin clip
+        # step 2: the graph walk on the navigation codes
+        ids, scores, walk_bytes = graph_walk(reader, index_dir, q, width, top_k, hdr, deadline, stopped)
+        dist_bytes += walk_bytes
+
+        # the 10th best navigation score sets the adaptive margins
         if scores.size > top_k:
             nav_s10 = float(np.partition(scores, scores.size - top_k)[scores.size - top_k])
         else:
             nav_s10 = float(scores.min()) if scores.size else 0.0
 
-        # step 3: re-score the best candidates with the refinement code
+        # step 3: add the residual code to the scores of the best candidates
         keep = refine_set(scores, width, top_k)
-        late = time.perf_counter() >= deadline
-        if late:
+        if time.perf_counter() >= deadline:
             if stopped is not None:
                 stopped[0] = True
-            # already used the walk budget; refine a smaller set (on a cold
+            # the walk used its whole budget: refine a smaller set (on a cold
             # disk the true neighbours the walk found often rank 100-500 on
-            # the nav code, so this can't be too small either)
+            # the navigation code, so this can't be too small either)
             keep = top_indices(scores, min(int(keep.size), max(top_k * 8, LATE_REFINE)))
         ids = ids[keep]
         scores = scores[keep]
@@ -317,162 +288,122 @@ class VecDB:
         ids = ids[order]
         scores = scores[order]
 
-        do_ref = time.perf_counter() < finish_by and not SKIP_REF
-        if do_ref and NEW_LAYOUT:
-            raw = reader.read_at(os.path.join(index_dir, REF2_FILE), 16, ids.tolist(), 16)
-            ref_codes = np.frombuffer(raw, dtype=np.uint8).reshape(ids.size, 16)
-            scores = scores + adc_scores(sq2_lut(q, hdr["ref_scale"]), ref_codes, 4)
-            dist_bytes += ids.size * 16
-        elif do_ref:
-            ref_m, ref_bits = hdr["ref_m"], hdr["ref_bits"]
-            ref_codebook, codebook_bytes = read_codebook(reader, os.path.join(index_dir, REF_CODEBOOK_FILE),
-                                                         ref_m, ref_bits)
-            ref_lut = lookup_table(ref_codebook, q[hdr["perm_ref"]])
-            dist_bytes += codebook_bytes
-            ref_bytes = ref_m * ref_bits // 8
-            raw = reader.read_at(os.path.join(index_dir, REF_CODES_FILE), ref_bytes, ids.tolist(), ref_bytes)
-            ref_codes = np.frombuffer(raw, dtype=np.uint8).reshape(ids.size, ref_bytes)
-            scores = scores + adc_scores(ref_lut, ref_codes, ref_bits)
-            dist_bytes += ids.size * ref_bytes
+        if time.perf_counter() < finish_by:
+            raw = reader.read_at(os.path.join(index_dir, RESIDUAL_FILE), RESIDUAL_BYTES, ids.tolist(),
+                                 RESIDUAL_BYTES)
+            codes = np.frombuffer(raw, dtype=np.uint8).reshape(ids.size, RESIDUAL_BYTES)
+            scores = scores + adc_scores(residual_lut(q, hdr["ref_scale"]), codes)
+            dist_bytes += ids.size * RESIDUAL_BYTES
         elif stopped is not None:
             stopped[0] = True
 
         # step 4: settle the top-k boundary with int8 / residual / exact rows
-        result, rerank_bytes = self._rerank(
-            reader, index_dir, q, ids, scores, width, top_k, hdr["dim"],
-            finish_by, hard_stop, stopped, hdr.get("sq8_scale"), nav_s10)
+        result, rerank_bytes = self._rerank(reader, index_dir, q, ids, scores, width, top_k,
+                                            finish_by, stopped, hdr["int8_scale"], nav_s10)
         return result, dist_bytes + rerank_bytes
 
-    def _rerank(self, reader, index_dir, q, ids, scores, width, top_k, dim,
-                finish_by=None, hard_stop=None, stopped=None, sq8_scale=None,
-                nav_s10=None):
-        # Candidates clearly inside the top-k are taken as they are. The ones
-        # near the boundary are scored again with something more exact:
-        # int8 copy -> int8 + residual (has an error bound) -> float32 row.
-        # From here on we use database rows (they also break ties).
-        def out_of_time(limit):
-            return limit is not None and time.perf_counter() >= limit
-
-        def mark_stopped():
-            if stopped is not None:
-                stopped[0] = True
-
+    def _rerank(self, reader, index_dir, q, ids, scores, width, top_k, finish_by, stopped,
+                int8_scale, nav_s10):
+        """Candidates clearly inside the top k are taken as they are. The ones
+        near the boundary are scored again with something more exact, in
+        three steps: int8 copy -> int8 + residual (has an error bound) ->
+        float32 row. Each step keeps what is now sure and passes on the rest.
+        From here on we use database rows (they also break ties)."""
         dist_bytes = 0
-        margin = (adaptive_rerank_margin(nav_s10, width)
-                  if nav_s10 is not None else final_margins(width)[1])
+        found_rows, found_scores = [], []
 
-        # if the finish budget is already gone, just map the current top-k
-        if out_of_time(finish_by):
-            mark_stopped()
-            keep = top_indices(scores, top_k)
-            keep = keep[np.argsort(ids[keep], kind="stable")]
-            rows = database_rows(reader, os.path.join(index_dir, ID_MAP_FILE), ids[keep])
-            order = np.lexsort((rows, -scores[keep]))[:top_k]
+        def take(rows, row_scores, n):
+            # the n best of these rows go into the result
+            best = np.lexsort((rows, -row_scores))[:n]
+            found_rows.append(rows[best])
+            found_scores.append(row_scores[best])
+
+        def result():
+            rows = np.concatenate(found_rows)
+            final = np.concatenate(found_scores)
+            order = np.lexsort((rows, -final))[:top_k]
             return [int(i) for i in rows[order]], dist_bytes
 
+        def out_of_time():
+            # past the finish time: the caller takes what it has
+            if time.perf_counter() < finish_by:
+                return False
+            if stopped is not None:
+                stopped[0] = True
+            return True
+
+        id_map = os.path.join(index_dir, ID_MAP_FILE)
+        if out_of_time():
+            keep = top_indices(scores, top_k)
+            take(database_rows(reader, id_map, ids[keep]), scores[keep], top_k)
+            return result()
+
+        # sure on the refined score
+        margin = adaptive_rerank_margin(nav_s10, width)
         inside, unsure = boundary_split(scores, top_k, margin)
-        rows = database_rows(reader, os.path.join(index_dir, ID_MAP_FILE),
-                             ids[np.concatenate([inside, unsure])])
-        unsure_rows = rows[inside.size:]
-        result_ids = [rows[:inside.size]]
-        result_scores = [scores[inside]]
+        rows = database_rows(reader, id_map, ids[np.concatenate([inside, unsure])])
+        found_rows.append(rows[:inside.size])
+        found_scores.append(scores[inside])
         need = top_k - inside.size
+        if need <= 0 or not unsure.size:
+            return result()
+        unsure_rows = rows[inside.size:]
+        order = np.argsort(unsure_rows, kind="stable")
+        cand = ids[unsure][order]
+        cand_rows = unsure_rows[order]
+        cand_scores = scores[unsure][order]
+        if out_of_time():
+            take(cand_rows, cand_scores, need)
+            return result()
 
-        if need > 0 and unsure.size:
-            order = np.argsort(unsure_rows, kind="stable")
-            cand = ids[unsure][order]
-            cand_rows = unsure_rows[order]
+        # 1. int8 copies (their scale came with the meta file)
+        raw = reader.read_at(os.path.join(index_dir, INT8_FILE), DIMENSION, cand.tolist(), DIMENSION)
+        int8_rows = np.frombuffer(raw, dtype=np.int8).reshape(cand.size, DIMENSION)
+        int8_score = int8_scores(int8_rows, q, int8_scale)
+        dist_bytes += cand.size * DIMENSION
+        inside, unsure = boundary_split(int8_score, need, INT8_MARGIN)
+        found_rows.append(cand_rows[inside])
+        found_scores.append(int8_score[inside])
+        need -= inside.size
+        cand = cand[unsure]
+        cand_rows = cand_rows[unsure]
+        cand_scores = int8_score[unsure]
+        if need <= 0 or not cand.size:
+            return result()
+        if out_of_time():
+            take(cand_rows, cand_scores, need)
+            return result()
 
-            if out_of_time(finish_by) or out_of_time(hard_stop):
-                mark_stopped()
-                best = np.lexsort((cand_rows, -scores[unsure][order]))[:need]
-                result_ids.append(cand_rows[best])
-                result_scores.append(scores[unsure][order][best])
-                need = 0
-            else:
-                # int8 copies
-                if sq8_scale is not None:
-                    # scale came with the meta file (already counted there)
-                    scale = sq8_scale
-                    raw = reader.read_at(os.path.join(index_dir, SQ8H_FILE), dim, cand.tolist(), dim)
-                    dist_bytes -= scale.nbytes
-                else:
-                    scale = np.frombuffer(reader.read_file(os.path.join(index_dir, SQ8_SCALE_FILE)),
-                                          dtype=np.float32)
-                    raw = reader.read_at(os.path.join(index_dir, SQ8_FILE), dim, cand.tolist(), dim)
-                sq = np.frombuffer(raw, dtype=np.int8).reshape(cand.size, dim)
-                sq_scores = int8_scores(sq, q, scale)
-                dist_bytes += scale.nbytes + cand.size * dim
-                inside2, unsure2 = boundary_split(sq_scores, need, SQ8_MARGIN)
-                result_ids.append(cand_rows[inside2])
-                result_scores.append(sq_scores[inside2])
-                need -= inside2.size
-                rest = cand[unsure2]
-                rest_rows = cand_rows[unsure2]
+        # 2. int8 + residual layer: every coordinate is within half a step
+        # of the real one, which bounds the error of the score
+        fine_scale = (int8_scale / 254.0).astype(np.float32)
+        raw = reader.read_at(os.path.join(index_dir, INT8_RESIDUAL_FILE), DIMENSION, cand.tolist(), DIMENSION)
+        dist_bytes += cand.size * DIMENSION
+        residual = np.frombuffer(raw, dtype=np.int8).reshape(cand.size, DIMENSION)
+        fine, bound = fine_scores(cand_scores, residual, q, fine_scale)
+        if (residual[:, 0] == -128).any():
+            # some row has no error bound, so nothing is sure
+            inside = np.empty(0, dtype=np.int64)
+            unsure = np.arange(cand.size)
+        else:
+            inside, unsure = boundary_split(fine, need, bound + FINE_SLACK)
+        found_rows.append(cand_rows[inside])
+        found_scores.append(fine[inside])
+        need -= inside.size
+        if need <= 0 or not unsure.size:
+            return result()
+        if out_of_time():
+            take(cand_rows[unsure], fine[unsure], need)
+            return result()
 
-                if need > 0 and rest.size and SKIP_RESID:
-                    exact_rows = np.sort(rest_rows)
-                    raw = reader.read_at(self.db_path, ROW_BYTES, exact_rows.tolist(), ROW_BYTES)
-                    vectors = np.frombuffer(raw, dtype=np.float32).reshape(exact_rows.size, dim)
-                    exact = exact_scores(vectors, q)
-                    dist_bytes += exact_rows.size * ROW_BYTES
-                    best = np.lexsort((exact_rows, -exact))[:max(need, 0)]
-                    result_ids.append(exact_rows[best])
-                    result_scores.append(exact[best])
-                elif need > 0 and rest.size:
-                    if out_of_time(finish_by) or out_of_time(hard_stop):
-                        mark_stopped()
-                        best = np.lexsort((rest_rows, -sq_scores[unsure2]))[:need]
-                        result_ids.append(rest_rows[best])
-                        result_scores.append(sq_scores[unsure2][best])
-                        need = 0
-                    else:
-                        # residual layer
-                        if sq8_scale is not None:
-                            # same rounding as the build: no read needed
-                            fine_scale = (sq8_scale / 254.0).astype(np.float32)
-                            raw = reader.read_at(os.path.join(index_dir, SQ8RH_FILE), dim, rest.tolist(), dim)
-                            dist_bytes += rest.size * dim
-                        else:
-                            fine_scale = np.frombuffer(reader.read_file(os.path.join(index_dir, SQ8R_SCALE_FILE)),
-                                                       dtype=np.float32)
-                            raw = reader.read_at(os.path.join(index_dir, SQ8R_FILE), dim, rest.tolist(), dim)
-                            dist_bytes += fine_scale.nbytes + rest.size * dim
-                        residual = np.frombuffer(raw, dtype=np.int8).reshape(rest.size, dim)
-                        fine, bound = fine_scores(sq_scores[unsure2], residual, q, fine_scale)
-                        if (residual[:, 0] == -128).any():
-                            # some row has no error bound, so nothing is sure
-                            inside3 = np.empty(0, dtype=np.int64)
-                            unsure3 = np.arange(rest.size)
-                        else:
-                            inside3, unsure3 = boundary_split(fine, need, bound + FINE_SLACK)
-                        result_ids.append(rest_rows[inside3])
-                        result_scores.append(fine[inside3])
-                        need -= inside3.size
-
-                        # exact float32 rows for whatever is left
-                        if need > 0 and unsure3.size:
-                            if out_of_time(finish_by) or out_of_time(hard_stop):
-                                mark_stopped()
-                                leftover_rows = rest_rows[unsure3]
-                                leftover_scores = fine[unsure3]
-                                best = np.lexsort((leftover_rows, -leftover_scores))[:need]
-                                result_ids.append(leftover_rows[best])
-                                result_scores.append(leftover_scores[best])
-                            else:
-                                exact_rows = np.sort(rest_rows[unsure3])
-                                raw = reader.read_at(self.db_path, ROW_BYTES, exact_rows.tolist(), ROW_BYTES)
-                                vectors = np.frombuffer(raw, dtype=np.float32).reshape(exact_rows.size, dim)
-                                exact = exact_scores(vectors, q)
-                                dist_bytes += exact_rows.size * ROW_BYTES
-                                best = np.lexsort((exact_rows, -exact))[:max(need, 0)]
-                                result_ids.append(exact_rows[best])
-                                result_scores.append(exact[best])
-
-        result_ids = np.concatenate(result_ids)
-        result_scores = np.concatenate(result_scores)
-        order = np.lexsort((result_ids, -result_scores))[:top_k]
-        return [int(i) for i in result_ids[order]], dist_bytes
+        # 3. exact float32 rows for whatever is left
+        exact_rows = np.sort(cand_rows[unsure])
+        raw = reader.read_at(self.db_path, ROW_BYTES, exact_rows.tolist(), ROW_BYTES)
+        vectors = np.frombuffer(raw, dtype=np.float32).reshape(exact_rows.size, DIMENSION)
+        exact = exact_scores(vectors, q)
+        dist_bytes += exact_rows.size * ROW_BYTES
+        take(exact_rows, exact, need)
+        return result()
 
     def retrieve(self, queries: Annotated[np.ndarray, (int, DIMENSION)],
                  skip: int, top_k: int = 10) -> Tuple[List[List[int]], int, int]:
@@ -506,6 +437,79 @@ class VecDB:
         norm_vec1 = np.linalg.norm(vec1)
         norm_vec2 = np.linalg.norm(vec2)
         return dot_product / (norm_vec1 * norm_vec2)
+
+
+# ----------------------------------------------------------------------
+# Finding the index
+# ----------------------------------------------------------------------
+def index_candidates(db_path, index_path=None):
+    # Where the index may be: the given path, next to the database, or in the
+    # repo next to this file (Git LFS), each also one folder deeper (a
+    # downloaded folder often ends up inside a folder of the same name).
+    name = os.path.basename(os.path.splitext(db_path)[0]) + "_index"
+    here = os.path.dirname(os.path.abspath(__file__))
+    roots = [os.path.splitext(db_path)[0] + "_index",
+             os.path.join(here, REPO_INDEX_DIR), os.path.join(here, name),
+             os.path.join(os.getcwd(), REPO_INDEX_DIR), os.path.join(os.getcwd(), name)]
+    if index_path:
+        roots.insert(0, index_path)
+    folders = []
+    for root in roots:
+        for folder in (root, os.path.join(root, name)):
+            if folder not in folders:
+                folders.append(folder)
+    return folders
+
+
+def index_is_complete(index_dir, num_records):
+    try:
+        with open(os.path.join(index_dir, HEADER_FILE), "rb") as f:
+            raw = f.read(HEADER_FIELDS * 4)
+    except FileNotFoundError:
+        return False
+    if raw.startswith(LFS_POINTER):
+        raise RuntimeError(f"{index_dir} holds Git LFS pointers, not the index files. "
+                           f"Run `git lfs install && git lfs pull` in the repo.")
+    fields = np.frombuffer(raw, dtype=np.int32)
+    if fields.size < HEADER_FIELDS or fields[0] != INDEX_MAGIC or fields[1] != num_records:
+        return False
+    dim = int(fields[2])
+    nav_bytes = int(fields[4]) * int(fields[5]) // 8
+
+    def size(name):
+        return file_size(os.path.join(index_dir, name))
+
+    try:
+        checks = [
+            size(ADJ_SLOTS_FILE) == num_records * ADJ_SLOT_BYTES,
+            size(ID_MAP_FILE) == num_records * 4,
+            size(INT8_FILE) == num_records * dim,
+            size(INT8_RESIDUAL_FILE) == num_records * dim,
+            size(NAV_CODES_FILE) == num_records * nav_bytes,
+            size(RESIDUAL_FILE) == num_records * RESIDUAL_BYTES,
+            size(META_FILE) > 1000,
+            size(SMALL_STOP_FILE) > 4,
+        ]
+    except FileNotFoundError:
+        return False
+    return all(checks)
+
+
+def part_names(path):
+    names = []
+    while os.path.exists(f"{path}{PART_SUFFIX}{len(names):03d}"):
+        names.append(f"{path}{PART_SUFFIX}{len(names):03d}")
+    return names
+
+
+def file_size(path):
+    # size of a file, or the summed size of its parts if it is split
+    if os.path.exists(path):
+        return os.path.getsize(path)
+    names = part_names(path)
+    if not names:
+        raise FileNotFoundError(path)
+    return sum(os.path.getsize(name) for name in names)
 
 
 # ----------------------------------------------------------------------
@@ -621,45 +625,46 @@ class DiskReader:
 
 
 # ----------------------------------------------------------------------
-# Reading the index
+# Step 1: the meta file
 # ----------------------------------------------------------------------
-def read_header(reader, index_dir):
-    raw = reader.read_file(os.path.join(index_dir, HEADER_FILE))
-    fields = np.frombuffer(raw, dtype=np.int32, count=HEADER_FIELDS)
-    if fields[0] != INDEX_MAGIC:
-        raise ValueError(f"{index_dir} is not a graph index")
-    dim = int(fields[2])
-    hdr = {
-        "rows": int(fields[1]),
-        "dim": dim,
-        "degree": int(fields[3]),
-        "nav_m": int(fields[4]),
-        "nav_bits": int(fields[5]),
-        "ref_m": int(fields[6]),
-        "ref_bits": int(fields[7]),
-        "entries": int(fields[8]),
-        "id_bits": int(fields[9]),
-        "leaves": int(fields[10]),
-    }
-    pos = HEADER_FIELDS * 4
-    perms = np.frombuffer(raw, dtype=np.uint8, offset=pos, count=2 * dim).astype(np.int64)
-    hdr["perm_nav"] = perms[:dim]
-    hdr["perm_ref"] = perms[dim:]
-    pos += 2 * dim
-    lengths = np.frombuffer(raw, dtype=np.uint8, offset=pos, count=GAP_CLASSES)
-    hdr["gap_lengths"] = [int(x) for x in lengths]
-    hdr["gap_decoder"] = gap_decoder(hdr["gap_lengths"])
-    return hdr
+def read_meta(reader, index_dir):
+    """Reads meta.bin (one read). Returns a dict with what the query needs
+    and the dist_bytes of what it compares against right away (codebook,
+    entry codes) plus the two scale vectors (they get multiplied with the
+    query).
 
-
-def read_codebook(reader, path, m, bits):
-    # returns the codebook and its size in bytes (that's what building the
-    # lookup table compares against, so it goes into dist_bytes)
-    raw = reader.read_file(path)
-    return decode_codebook(raw, m, bits), len(raw)
+    Layout: magic (4 bytes), number of entry points (2), two build counts
+    (2 + 2, not used by queries), gap code lengths, the dimension order of
+    the navigation code, the navigation codebook, the residual scale and the
+    int8 scale (float16 per dimension), the entry ids (uint32) and their
+    navigation codes."""
+    raw = reader.read_file(os.path.join(index_dir, META_FILE))
+    if int.from_bytes(raw[0:4], "little") != META_MAGIC:
+        raise ValueError(f"{index_dir} has no meta file of this index version")
+    n_entries = int.from_bytes(raw[4:6], "little")
+    pos = 10
+    lengths = [int(x) for x in raw[pos:pos + GAP_CLASSES]]
+    pos += GAP_CLASSES
+    perm = np.frombuffer(raw, dtype=np.uint8, count=DIMENSION, offset=pos).astype(np.int64)
+    pos += DIMENSION
+    nav_cb = decode_codebook(raw[pos:pos + NAV_CB_BYTES], NAV_M, NAV_BITS)
+    pos += NAV_CB_BYTES
+    ref_scale = np.frombuffer(raw, dtype="<f2", count=DIMENSION, offset=pos).astype(np.float32)
+    pos += 2 * DIMENSION
+    int8_scale = np.frombuffer(raw, dtype="<f2", count=DIMENSION, offset=pos).astype(np.float32)
+    pos += 2 * DIMENSION
+    e_ids = np.frombuffer(raw, dtype="<u4", count=n_entries, offset=pos).astype(np.int64)
+    pos += 4 * n_entries
+    e_codes = np.frombuffer(raw, dtype=np.uint8, count=n_entries * NAV_BYTES, offset=pos).reshape(
+        n_entries, NAV_BYTES)
+    hdr = {"perm_nav": perm, "gap_decoder": gap_decoder(lengths), "nav_cb": nav_cb,
+           "ref_scale": ref_scale, "int8_scale": int8_scale, "e_ids": e_ids, "e_codes": e_codes}
+    dist = NAV_CB_BYTES + 2 * DIMENSION + 2 * DIMENSION + n_entries * NAV_BYTES
+    return hdr, dist
 
 
 def decode_codebook(raw, m, bits):
+    # int8 centroids times a float16 scale per sub-space
     size = len(raw) - 2 * m
     entries = np.frombuffer(raw, dtype=np.int8, count=size).reshape(m, 1 << bits, -1)
     scales = np.frombuffer(raw, dtype=np.float16, offset=size, count=m).astype(np.float32)
@@ -667,34 +672,36 @@ def decode_codebook(raw, m, bits):
 
 
 def lookup_table(codebook, q_permuted):
-    # lut[j, c] = dot(query part j, centroid c of subspace j)
+    # lut[j, c] = dot(query part j, centroid c of sub-space j)
     m, _, dsub = codebook.shape
     return np.einsum("mkd,md->mk", codebook, q_permuted.reshape(m, dsub))
 
 
-def adc_table(lut, bits):
-    # per code byte: the lut values of the subspaces in that byte for each of
-    # the 256 byte values (4-bit codes: low nibble = even subspace)
-    if bits == 8:
-        return lut[:, :, None]
+def adc_table(lut):
+    # per code byte: the lut values of its two sub-spaces for each of the 256
+    # byte values (low nibble = even sub-space)
     x = np.arange(256)
     low = lut[0::2][:, x & 0x0F]
     high = lut[1::2][:, x >> 4]
     return np.stack([low, high], axis=-1)
 
 
-def adc_scores(lut, codes, bits):
-    # dot product of the query with PQ coded vectors
+def adc_scores(lut, codes):
+    # dot product of the query with 4-bit coded vectors (low nibble = even sub-space)
     scores = np.zeros(codes.shape[0], dtype=np.float32)
     for j in range(lut.shape[0]):
-        if bits == 8:
-            sub = codes[:, j]
-        elif j % 2 == 0:
+        if j % 2 == 0:
             sub = codes[:, j // 2] & 0x0F
         else:
             sub = codes[:, j // 2] >> 4
         scores += lut[j, sub]
     return scores
+
+
+def code_scores(tab, codes):
+    # navigation scores of whole codes, added up in byte order (the same
+    # order however the code was read, so a score never depends on that)
+    return tab[np.arange(NAV_BYTES), codes].reshape(codes.shape[0], -1).cumsum(axis=1)[:, -1]
 
 
 # ----------------------------------------------------------------------
@@ -736,6 +743,9 @@ def gap_decoder(lengths):
 
 
 def decode_list(data, node, decoder):
+    # Bit layout (see encode_lists): 6 bits degree, 6 bits how many
+    # neighbours are above the node, then every gap = class code + the bits
+    # under its leading one.
     size, lead, low = decoder
     n = len(data) * 8
     v = int.from_bytes(data, "big")
@@ -761,82 +771,311 @@ def decode_list(data, node, decoder):
     return out
 
 
-def gap_code_lengths(counts):
-    # huffman code lengths for the gap classes, at most GAP_CODE_MAX bits
-    counts = np.maximum(np.asarray(counts, dtype=np.int64), 0)
-    counts[1:] = np.maximum(counts[1:], 1)
-    while True:
-        heap = []
-        for c, n in enumerate(counts):
-            if c and n:
-                heap.append((int(n), [c]))
-        heapq.heapify(heap)
-        lengths = [0] * GAP_CLASSES
-        while len(heap) > 1:
-            a = heapq.heappop(heap)
-            b = heapq.heappop(heap)
-            for c in a[1] + b[1]:
-                lengths[c] += 1
-            heapq.heappush(heap, (a[0] + b[0], a[1] + b[1]))
-        if max(lengths) <= GAP_CODE_MAX:
-            return lengths
-        # too long, flatten the counts and try again
-        counts[1:] = counts[1:] // 2 + 1
-
-
-def list_gaps(nodes, nbrs):
-    # padded lists (-1 = empty). neighbours above the node ascending and
-    # below it descending, as gaps going outwards from the node
-    valid = nbrs >= 0
-    up = valid & (nbrs > nodes[:, None])
-    far = np.int64(1) << 40
-    above = np.sort(np.where(up, nbrs, far), axis=1)
-    below = -np.sort(np.where(valid & ~up, -nbrs, far), axis=1)
-    gaps_up = np.diff(np.concatenate([nodes[:, None], above], axis=1), axis=1)
-    gaps_down = -np.diff(np.concatenate([nodes[:, None], below], axis=1), axis=1)
-    return gaps_up, gaps_down, up.sum(axis=1), valid.sum(axis=1)
-
-
-def encode_lists(nodes, nbrs, lengths):
-    # Bit layout of one list: 6 bits degree, 6 bits how many are above the
-    # node, then every gap = class code + the bits under its leading one.
-    # MSB first, padded to whole bytes, empty list = 0 bytes.
-    # Done with numpy for a whole chunk of rows at once (python is too slow
-    # for 20M lists).
-    codes = np.array(canonical_codes(lengths), dtype=np.int64)
-    code_len = np.asarray(lengths, dtype=np.int64)
-    gaps_up, gaps_down, n_up, degree = list_gaps(nodes, nbrs)
-    k = np.arange(nbrs.shape[1])
-    gaps = np.concatenate([gaps_up, gaps_down], axis=1)
-    used = np.concatenate([k < n_up[:, None], k < (degree - n_up)[:, None]], axis=1)
-    gaps = np.where(used, gaps, 1)
-    cls = np.frexp(gaps.astype(np.float64))[1].astype(np.int64)     # bit length of the gap
-
-    # value and bit width of every field (header first)
-    value = (codes[cls] << (cls - 1)) | (gaps - (np.int64(1) << (cls - 1)))
-    width = np.where(used, code_len[cls] + cls - 1, 0)
-    header = (degree << 6) | n_up
-    value = np.concatenate([header[:, None], value], axis=1)
-    width = np.concatenate([np.where(degree > 0, 12, 0)[:, None], width], axis=1)
-
-    row_bytes = (width.sum(axis=1) + 7) // 8
-    row_start = np.concatenate([[0], np.cumsum(row_bytes)[:-1]]) * 8
-    field_start = row_start[:, None] + np.cumsum(width, axis=1) - width
-
-    # write every field bit by bit into one long bit array
-    keep = width > 0
-    v, w, s = value[keep], width[keep], field_start[keep]
-    t = np.arange(int(w.max()) if w.size else 0)
-    bit_on = t[None, :] < w[:, None]
-    bits = (v[:, None] >> np.maximum(w[:, None] - 1 - t[None, :], 0)) & 1
-    stream = np.zeros(int(row_bytes.sum()) * 8, dtype=np.uint8)
-    stream[(s[:, None] + t[None, :])[bit_on]] = bits[bit_on]
-    return np.packbits(stream).tobytes(), row_bytes
-
-
 # ----------------------------------------------------------------------
-# Learned stop
+# Step 2: the graph walk
 # ----------------------------------------------------------------------
+def graph_walk(reader, index_dir, q, width, top_k, hdr, deadline, stopped):
+    """Best-first search keeping the `width` best candidates. Returns the ids
+    and navigation scores of every vector we scored (in the order they were
+    scored) and the dist_bytes."""
+    codes_path = os.path.join(index_dir, NAV_CODES_FILE)
+    codes_fd = reader.fd(codes_path)
+    if codes_fd is None:
+        raise IOError(f"{codes_path} must be one file, not split")
+    read_list = neighbour_list_reader(reader, os.path.join(index_dir, ADJ_SLOTS_FILE), hdr["gap_decoder"])
+
+    # tab[b, x, :] = what code byte b adds to this query's score when it is x
+    tab = adc_table(lookup_table(hdr["nav_cb"], q[hdr["perm_nav"]]))
+    contrib = tab.sum(axis=2, dtype=np.float64)
+    rank = byte_rank(contrib, width)
+    staged_plan = staged_read_plan(contrib, rank, width)
+    parent_plan = parent_read_plan(contrib, rank)
+
+    scored, seeds = pick_seeds(contrib, hdr)
+    model, every, stop_at = load_stop_model(reader, index_dir, width)
+    state = StopState(scored.values())
+    h100 = state.heaps[100]
+
+    # best = min-heap of the `width` best (score, id) in the candidate list
+    # frontier = max-heap of candidates not expanded yet
+    # bar = min-heap of the `width` best scores seen so far (also the ones we
+    #       did not push); a new vector that can't beat bar[0] is dropped
+    best, frontier = [], []
+    considered, expanded = set(), set()
+    full_codes = {}      # navigation codes read whole this query (parents of later reads)
+
+    def consider(u, s):
+        considered.add(u)
+        if len(best) < width:
+            heapq.heappush(best, (s, u))
+            heapq.heappush(frontier, (-s, u))
+        elif s > best[0][0]:
+            heapq.heapreplace(best, (s, u))
+            heapq.heappush(frontier, (-s, u))
+
+    # dict.fromkeys drops duplicate seeds but keeps their order
+    for u in dict.fromkeys(seeds):
+        consider(u, scored[u])
+    bar = sorted(scored.values(), reverse=True)[:width]
+    heapq.heapify(bar)
+
+    dist_bytes = 0
+    step = -1
+    skipped = 0          # neighbours dropped by the staged reads
+    cost_cap = WALK_COST_CAP or math.inf
+    dist_weight = C / FLOAT32_VECTOR_BYTES
+    while frontier:
+        if time.perf_counter() >= deadline:
+            if stopped is not None:
+                stopped[0] = True
+            break
+        if reader.bytes_read + dist_weight * dist_bytes >= cost_cap:
+            break
+        neg, v = heapq.heappop(frontier)
+        step += 1
+        if len(best) >= width and -neg < best[0][0]:
+            break        # not in the candidate list anymore, so nothing better is left
+        if model is not None and step % every == 0:
+            inputs = state.inputs(step, len(scored) + skipped, -neg)
+            if stop_score(model, inputs) >= stop_at:
+                break
+            if (EARLY_PATIENCE_FRAC and width >= EARLY_STOP_MIN
+                    and (step - state.last[10]) >= int(EARLY_PATIENCE_FRAC * width)):
+                break
+        if v in expanded:
+            continue
+        expanded.add(v)
+
+        # split v's neighbours into new ones and ones scored up front
+        new, known = [], []
+        for u in read_list(v):
+            if u not in considered:
+                if u in scored:
+                    known.append(u)
+                else:
+                    new.append(u)
+        considered.update(new)
+
+        # score the new ones: the whole code while the list is not full yet,
+        # else a few bytes at a time (dropping the hopeless ones early)
+        if new:
+            count = len(new)
+            parent_code = full_codes.get(v)
+            if len(bar) < width:
+                codes, scores, spent = score_full(reader, codes_path, new, tab)
+            elif parent_code is not None:
+                new, codes, scores, spent = score_with_parent(
+                    reader, codes_fd, codes_path, new, tab, contrib, parent_code, parent_plan, bar[0])
+            else:
+                new, codes, scores, spent = score_staged(reader, codes_path, new, tab, contrib,
+                                                         staged_plan, bar[0])
+            dist_bytes += spent
+            skipped += count - len(new)
+
+        if new:
+            for u, c in zip(new, codes):
+                full_codes[u] = c
+            for u, s in zip(new, scores.tolist()):
+                scored[u] = s
+                if len(bar) < width:
+                    heapq.heappush(bar, s)
+                elif s > bar[0]:
+                    heapq.heapreplace(bar, s)
+                if len(h100) < 100 or s > h100[0]:     # otherwise it changes nothing
+                    state.add(s, step)
+                if len(best) < width:
+                    heapq.heappush(best, (s, u))
+                    heapq.heappush(frontier, (-s, u))
+                elif s > best[0][0]:
+                    heapq.heapreplace(best, (s, u))
+                    heapq.heappush(frontier, (-s, u))
+        for u in known:
+            consider(u, scored[u])
+
+    ids = np.fromiter(scored.keys(), dtype=np.int64, count=len(scored))
+    scores = np.fromiter(scored.values(), dtype=np.float32, count=len(scored))
+    return ids, scores, dist_bytes
+
+
+def neighbour_list_reader(reader, slots_path, decoder):
+    """Returns read_list(v): the neighbour ids of v. One 128-byte slot per
+    vector: a length byte, then the coded list. Only length + 1 bytes are
+    read. Every part of a split file holds whole slots, so a slot is read
+    from its part directly."""
+    starts, fds, _ = reader.open(slots_path)
+    if any(s % ADJ_SLOT_BYTES for s in starts):
+        raise IOError(f"{slots_path}: a part does not hold whole slots")
+    first_slot = [s // ADJ_SLOT_BYTES for s in starts]
+
+    def read_list(v):
+        i = bisect_right(first_slot, v) - 1
+        fd, offset = fds[i], (v - first_slot[i]) * ADJ_SLOT_BYTES
+        head = pread(fd, 1, offset)
+        if len(head) != 1:
+            raise IOError(f"short read from {slots_path} at slot {v}")
+        length = head[0]
+        packed = pread(fd, length, offset + 1) if length else b""
+        if len(packed) != length:
+            raise IOError(f"short read from {slots_path} at slot {v}")
+        reader.bytes_read += 1 + length
+        return decode_list(packed, v, decoder) if length else []
+
+    return read_list
+
+
+def pick_seeds(contrib, hdr):
+    """Scores the entry points from meta.bin (their codes came with it).
+    Returns {id: score} and the seeds: the SEED_ENTRIES best + the root."""
+    e_ids = hdr["e_ids"]
+    e_scores = contrib[np.arange(NAV_BYTES)[None, :], hdr["e_codes"]].sum(axis=1)
+    scored = dict(zip(e_ids.tolist(), e_scores.tolist()))
+    by_score = np.argsort(-e_scores, kind="stable")
+    seeds = [int(e_ids[i]) for i in by_score[:SEED_ENTRIES]] + [int(e_ids[0])]
+    return scored, seeds
+
+
+# ---- reading codes a few bytes at a time ----
+def byte_rank(contrib, width):
+    # code bytes ordered by how much they vary for this query, most first
+    # (from L = FINE_STAGE_MAX in groups of STAGE_GROUP bytes)
+    var = contrib.var(axis=1)
+    g = STAGE_GROUP if width >= FINE_STAGE_MAX else 1
+    groups = np.argsort(-var.reshape(-1, g).sum(axis=1), kind="stable")
+    return (groups[:, None] * g + np.arange(g)).ravel()
+
+
+def byte_runs(cols):
+    # sorted byte positions -> list of (start, length) runs
+    runs = []
+    for c in cols.tolist():
+        if runs and runs[-1][0] + runs[-1][1] == c:
+            runs[-1][1] += 1
+        else:
+            runs.append([c, 1])
+    return [tuple(r) for r in runs]
+
+
+def staged_read_plan(contrib, rank, width):
+    """The steps of score_staged. Per step: the byte runs to read, their
+    positions, and the lift = mean + z * std of what the bytes not read yet
+    can add. Then the runs and positions of the bytes left."""
+    mean = contrib.mean(axis=1)
+    var = contrib.var(axis=1)
+    if width < WIDE_FROM:
+        stage_bytes, stage_z = STAGE_BYTES_NARROW, STAGE_Z_NARROW
+    elif width < FINE_STAGE_MAX:
+        stage_bytes, stage_z = STAGE_BYTES_MID, STAGE_Z_MID
+    else:
+        stage_bytes, stage_z = STAGE_BYTES_WIDE, STAGE_Z_WIDE
+    tests = []
+    start = 0
+    for k, z in zip(stage_bytes, stage_z):
+        cols = np.sort(rank[start:k])
+        rest = rank[k:]
+        lift = float(mean[rest].sum() + z * math.sqrt(var[rest].sum()))
+        tests.append((byte_runs(cols), cols, lift))
+        start = k
+    cols = np.sort(rank[start:])
+    return tests, byte_runs(cols), cols
+
+
+def parent_read_plan(contrib, rank):
+    """The steps of score_with_parent: one byte per step, in `rank` order.
+    Per step: the byte, what each of its 256 values adds (a list), the bytes
+    not read yet, and (base, b) of the bound on what they can add:
+        base + b * (what the parent's code scores on them)
+    Also returns the bytes of all steps and the last byte."""
+    mean = contrib.mean(axis=1)
+    var = contrib.var(axis=1)
+    steps = []
+    for k in PARENT_STAGES:
+        byte = int(rank[k - 1])
+        rest = rank[k:]
+        mu = float(mean[rest].sum())
+        sd = math.sqrt(float(var[rest].sum()))
+        a, b, c, sres = PARENT_FIT[k - 1]
+        steps.append((byte, contrib[byte].tolist(), rest, a * sd + c * mu + PARENT_Z * sres * sd, b))
+    step_bytes = np.array([step[0] for step in steps])
+    return steps, step_bytes, int(rank[PARENT_STAGES[-1]])
+
+
+def score_full(reader, codes_path, new, tab):
+    """Reads the whole code of every vector in `new`.
+    Returns the codes, the scores and the dist_bytes."""
+    raw = reader.read_at(codes_path, NAV_BYTES, new, NAV_BYTES)
+    codes = np.frombuffer(raw, dtype=np.uint8).reshape(len(new), NAV_BYTES)
+    return codes, code_scores(tab, codes), len(new) * NAV_BYTES
+
+
+def score_staged(reader, codes_path, new, tab, contrib, plan, bar_min):
+    """Reads the codes of `new` a few bytes at a time (see STAGE_BYTES_*) and
+    drops a vector as soon as it can't beat bar_min. Returns the vectors
+    left, their codes and scores (None if none is left) and the dist_bytes."""
+    tests, last_runs, last_cols = plan
+    codes = np.empty((len(new), NAV_BYTES), dtype=np.uint8)
+    rows = np.arange(len(new))
+    part = 0.0
+    spent = 0
+    for runs, cols, lift in tests:
+        m = len(new)
+        raw = reader.read_runs(codes_path, runs, new, NAV_BYTES)
+        chunk = np.frombuffer(raw, dtype=np.uint8).reshape(m, cols.size)
+        spent += m * cols.size
+        codes[rows[:, None], cols] = chunk
+        part = part + contrib[cols, chunk].sum(axis=1)
+        go = part + lift >= bar_min
+        new = [u for u, ok in zip(new, go.tolist()) if ok]
+        if not new:
+            return new, None, None, spent
+        rows = rows[go]
+        part = part[go]
+    m = len(new)
+    raw = reader.read_runs(codes_path, last_runs, new, NAV_BYTES)
+    codes[rows[:, None], last_cols] = np.frombuffer(raw, dtype=np.uint8).reshape(m, last_cols.size)
+    spent += m * last_cols.size
+    codes = codes[rows]
+    return new, codes, code_scores(tab, codes), spent
+
+
+def score_with_parent(reader, codes_fd, codes_path, new, tab, contrib, parent_code, plan, bar_min):
+    """Same as score_staged, but the bound on the bytes not read yet comes
+    from the parent's code (see PARENT_FIT). One byte per step and per
+    vector, so a hopeless vector costs only the bytes read until it fails."""
+    steps, step_bytes, last_byte = plan
+    parent = contrib[np.arange(NAV_BYTES), parent_code]     # what the parent scores on each byte
+    tests = [(byte, values, base + b * float(np.add.reduce(parent[rest])))
+             for byte, values, rest, base, b in steps]
+    survivors, survivor_bytes = [], []
+    nread = 0
+    try:
+        for u in new:
+            offset = u * NAV_BYTES
+            part = 0.0
+            got = []
+            for byte, values, bound in tests:
+                x = pread(codes_fd, 1, offset + byte)[0]
+                got.append(x)
+                part = part + values[x]
+                if not (part + bound >= bar_min):
+                    break
+            else:
+                survivors.append(u)
+                survivor_bytes.append(got)
+            nread += len(got)
+    except IndexError:
+        raise IOError(f"short read from {codes_path}") from None
+    reader.bytes_read += nread
+    if not survivors:
+        return survivors, None, None, nread
+    m = len(survivors)
+    codes = np.empty((m, NAV_BYTES), dtype=np.uint8)
+    codes[:, step_bytes] = np.array(survivor_bytes, dtype=np.uint8)
+    raw = reader.read_at(codes_path, 1, survivors, NAV_BYTES, start=last_byte)
+    codes[:, last_byte] = np.frombuffer(raw, dtype=np.uint8)
+    return survivors, codes, code_scores(tab, codes), nread + m
+
+
+# ---- learned stop ----
 class StopState:
     """What the stop model looks at: the 10/30/100 best scores so far, when a
     new vector last got into the top 10 / top 30, and the 10th best score at
@@ -886,13 +1125,31 @@ class StopState:
                 near / 100.0)
 
 
+def load_stop_model(reader, index_dir, width):
+    """The stop model for this width: (model, check every n steps, stop
+    threshold). model is None below STOP_MIN_WIDTH: never stop early."""
+    if width < STOP_MIN_WIDTH:
+        return None, 0, 0.0
+    if width >= WIDE_FROM:
+        model = read_stop_model(reader, os.path.join(index_dir, STOP_MODEL_FILE))
+        miss = STOP_MISS * (width / STOP_MODEL_WIDTH) ** -STOP_MISS_EXP
+        return model, STOP_EVERY, math.log((1 - miss) / miss)
+    model = read_stop_model(reader, os.path.join(index_dir, SMALL_STOP_FILE))
+    every = NARROW_STOP_EVERY_LOW if width <= STOP_TUNE_MAX_WIDTH else NARROW_STOP_EVERY
+    miss = SMALL_STOP_MISS * min(1.0, SMALL_STOP_REF / width) ** SMALL_STOP_EXP
+    return model, every, math.log((1 - miss) / miss)
+
+
 def read_stop_model(reader, path):
-    """Boosted trees (heap order, node i -> children 2i+1, 2i+2).
-    Plain layout: uint16 trees, uint8 depth, uint8 inputs, split inputs (uint8),
-    thresholds (f16), leaf values (f16), bias (f16).
-    Packed layout (depth byte + 128): per input a f16 start and step of a
-    threshold grid, split inputs as 4 bits, thresholds as grid index (255 =
-    always left), f16 scale + int8 leaf values, bias.
+    """Boosted trees (heap order, node i -> children 2i+1, 2i+2). Byte 0-1:
+    number of trees, byte 2: depth (low 5 bits) + layout flag, byte 3:
+    number of inputs. Two layouts:
+      flag 64  (stop_model.bin): split inputs as 4 bits, float16
+               thresholds, float16 leaf values, float16 bias.
+      flag 128 (stop_narrow_small.bin): per input a float16 start and step
+               of a threshold grid, split inputs as 4 bits, thresholds as
+               grid index (255 = always left), float16 scale + int8 leaf
+               values, float16 bias.
     Returns (split, threshold, value, bias) as python lists."""
     raw = reader.read_file(path)
     n_trees = int.from_bytes(raw[:2], "little")
@@ -901,23 +1158,15 @@ def read_stop_model(reader, path):
     inner = (1 << depth) - 1
     leaves = 1 << depth
     n = n_trees * inner
-    if raw[2] & 64:
-        # bottom4 compact layout: 4-bit split inputs, f16 thresholds, leaf values
-        # f16 (flag 32 clear) or int8 with one f16 scale per tree (flag 32 set), bias
+    if raw[2] & 64 and not raw[2] & 32:
         o = 4
         nib = np.frombuffer(raw, dtype=np.uint8, count=(n + 1) // 2, offset=o)
         split = np.stack([nib >> 4, nib & 15], axis=1).ravel()[:n].astype(np.intp).reshape(n_trees, inner)
         o += (n + 1) // 2
         threshold = np.frombuffer(raw, dtype="<f2", count=n, offset=o).reshape(n_trees, inner)
         o += 2 * n
-        if raw[2] & 32:
-            tscale = np.frombuffer(raw, dtype="<f2", count=n_trees, offset=o).astype(np.float64)
-            o += 2 * n_trees
-            value = np.frombuffer(raw, dtype=np.int8, count=n_trees * leaves, offset=o).reshape(n_trees, leaves) * tscale[:, None]
-            o += n_trees * leaves
-        else:
-            value = np.frombuffer(raw, dtype="<f2", count=n_trees * leaves, offset=o).reshape(n_trees, leaves)
-            o += 2 * n_trees * leaves
+        value = np.frombuffer(raw, dtype="<f2", count=n_trees * leaves, offset=o).reshape(n_trees, leaves)
+        o += 2 * n_trees * leaves
         bias = float(np.frombuffer(raw, dtype="<f2", count=1, offset=o)[0])
     elif raw[2] & 128:
         grid = np.frombuffer(raw, dtype="<f2", count=2 * n_inputs, offset=4).astype(np.float64)
@@ -934,13 +1183,7 @@ def read_stop_model(reader, path):
         value = value.reshape(n_trees, leaves) * scale
         bias = float(np.frombuffer(raw, dtype="<f2", count=1, offset=o + 2 + n_trees * leaves)[0])
     else:
-        o = 4
-        split = np.frombuffer(raw, dtype=np.uint8, count=n, offset=o).reshape(n_trees, inner)
-        o += n
-        threshold = np.frombuffer(raw, dtype="<f2", count=n, offset=o).reshape(n_trees, inner)
-        o += 2 * n
-        value = np.frombuffer(raw, dtype="<f2", count=n_trees * leaves, offset=o).reshape(n_trees, leaves)
-        bias = float(np.frombuffer(raw, dtype="<f2", count=1, offset=o + 2 * n_trees * leaves)[0])
+        raise ValueError(f"{path}: unknown stop model layout")
     return (split.astype(np.intp).tolist(), threshold.astype(np.float64).tolist(),
             value.astype(np.float64).tolist(), bias)
 
@@ -963,732 +1206,12 @@ def stop_score(model, inputs):
     return bias + total
 
 
-def stop_threshold(width):
-    if width >= WIDE_FROM:
-        miss = STOP_MISS * (width / STOP_MODEL_WIDTH) ** -STOP_MISS_EXP
-    else:
-        miss = NARROW_STOP_MISS
-    return math.log((1 - miss) / miss)
-
-
 # ----------------------------------------------------------------------
-# Staged code reads
+# Step 3: refinement with the residual code
 # ----------------------------------------------------------------------
-def byte_runs(cols):
-    # sorted byte positions -> list of (start, length) runs
-    runs = []
-    for c in cols.tolist():
-        if runs and runs[-1][0] + runs[-1][1] == c:
-            runs[-1][1] += 1
-        else:
-            runs.append([c, 1])
-    return [tuple(r) for r in runs]
-
-
-def staged_read_plan(tab, width):
-    # contrib[b, x] = what byte b adds to the score when it is x.
-    # Bytes whose contribution varies most for this query are read first.
-    contrib = tab.sum(axis=2, dtype=np.float64)
-    mean = contrib.mean(axis=1)
-    var = contrib.var(axis=1)
-    g = STAGE_GROUP if width >= FINE_STAGE_MAX else 1
-    groups = np.argsort(-var.reshape(-1, g).sum(axis=1), kind="stable")
-    rank = (groups[:, None] * g + np.arange(g)).ravel()
-    if width < WIDE_STAGE_WIDTH:
-        stage_bytes, stage_z = STAGE_BYTES_NARROW, STAGE_Z
-    elif width < FINE_STAGE_MAX:
-        stage_bytes, stage_z = STAGE_BYTES_FINE_WIDE, STAGE_Z_FINE_WIDE
-    else:
-        stage_bytes, stage_z = STAGE_BYTES, STAGE_Z_WIDE
-    tests = []
-    start = 0
-    for k, z in zip(stage_bytes, stage_z):
-        cols = np.sort(rank[start:k])
-        rest = rank[k:]
-        lift = float(mean[rest].sum() + z * math.sqrt(var[rest].sum()))
-        tests.append((byte_runs(cols), cols, lift))
-        start = k
-    cols = np.sort(rank[start:])
-    return contrib, tests, (byte_runs(cols), cols)
-
-
-# ----------------------------------------------------------------------
-# Entry points
-# ----------------------------------------------------------------------
-def parent_read_plan(contrib, width):
-    # same byte order as staged_read_plan; per stage: runs, cols, k, mu, sd
-    mean = contrib.mean(axis=1)
-    var = contrib.var(axis=1)
-    g = STAGE_GROUP if width >= FINE_STAGE_MAX else 1
-    groups = np.argsort(-var.reshape(-1, g).sum(axis=1), kind="stable")
-    rank = (groups[:, None] * g + np.arange(g)).ravel()
-    n = rank.size
-    tests = []
-    start = 0
-    for k in PARENT_STAGES:
-        if k <= start or k >= n:
-            continue
-        cols = np.sort(rank[start:k])
-        rest = rank[k:]
-        mu = float(mean[rest].sum())
-        sd = math.sqrt(float(var[rest].sum()))
-        a, b, c, sres = PARENT_FIT[k - 1]
-        tests.append((byte_runs(cols), cols, rank[k:], a * sd + c * mu + PARENT_Z * sres * sd, b))
-        start = k
-    cols = np.sort(rank[start:])
-    return tests, (byte_runs(cols), cols)
-
-
-def block_order(contrib, g=STAGE_GROUP):
-    # g-byte blocks of the code, most varying (for this query) first
-    var = contrib.var(axis=1)
-    return np.argsort(-var.reshape(-1, g).sum(axis=1), kind="stable").tolist()
-
-
-def rank_table(reader, table, count, lo, hi, contrib, blocks, keep, always=None, g=STAGE_GROUP,
-               n_lead=RANK_QUARTERS):
-    """Rows lo..hi of a block table (count ids, then the codes cut in g-byte
-    blocks). Rank them by the first n_lead blocks, then score the `keep` best
-    (+ row `always`) with the whole code. Returns ids, scores, row numbers
-    and dist_bytes."""
-    lead, rest = blocks[:n_lead], blocks[n_lead:]
-    n = hi - lo
-    guess = np.zeros(n)
-    for k in lead:
-        raw = reader.read(table, n * g, count * ID_BYTES + (k * count + lo) * g)
-        part = np.frombuffer(raw, dtype=np.uint8).reshape(n, g)
-        guess += contrib[k * g + np.arange(g), part].sum(axis=1)
-    rows = np.argsort(-guess, kind="stable")[:keep]
-    if always is not None:
-        rows = np.union1d(rows, [always - lo])
-    rows = np.sort(rows)
-    scores = guess[rows]
-    for k in rest:
-        offsets = [count * ID_BYTES + (k * count + lo + int(r)) * g for r in rows]
-        raw = b"".join(reader.read(table, g, off) for off in offsets)
-        part = np.frombuffer(raw, dtype=np.uint8).reshape(rows.size, g)
-        scores = scores + contrib[k * g + np.arange(g), part].sum(axis=1)
-    raw = b"".join(reader.read(table, ID_BYTES, (lo + int(r)) * ID_BYTES) for r in rows)
-    ids = np.frombuffer(raw, dtype="<u4").astype(np.int64)
-    spent = (n * len(lead) + rows.size * len(rest)) * g
-    return ids, scores, lo + rows, spent
-
-
-def pick_seeds(reader, index_dir, contrib, width, hdr):
-    """Score the entry points, and the leaf medoids under the best entries.
-    Returns the scores we got ({id: score}), the seeds and the dist_bytes."""
-    n_entries, n_leaves = hdr["entries"], hdr["leaves"]
-    wide = width >= DEEP_WIDTH
-    if wide:
-        keep, take = WIDE_RESCORE
-        entries_file, leaves_file = ENTRIES_Q_FILE, ENTRY_LEAVES_Q_FILE
-        g, n_lead = STAGE_GROUP, RANK_QUARTERS
-        blocks = block_order(contrib)
-        groups = DEEP_GROUPS
-    else:
-        # narrow searches rank by the 4 most varying single bytes
-        keep, take = ENTRY_RESCORE, LEAF_RESCORE
-        entries_file, leaves_file = ENTRIES_B_FILE, ENTRY_LEAVES_B_FILE
-        g, n_lead = 1, N_LEAD_NARROW
-        blocks = block_order(contrib, 1)
-        groups = NARROW_GROUPS
-    if not n_leaves:
-        groups = 0
-    dist_bytes = 0
-
-    if not wide and "e_ids" in hdr:
-        # small entry table from the meta file: whole codes, already read
-        e_ids = hdr["e_ids"]
-        nb = contrib.shape[0]
-        e_scores = contrib[np.arange(nb)[None, :], hdr["e_codes"]].sum(axis=1)
-        scored = dict(zip(e_ids.tolist(), e_scores.tolist()))
-        by_score = np.argsort(-e_scores, kind="stable")
-        seeds = [int(e_ids[i]) for i in by_score[:SEED_ENTRIES]] + [int(e_ids[0])]
-        return scored, seeds, 0
-    if ROOT_ONLY:
-        raw = reader.read(os.path.join(index_dir, entries_file), ID_BYTES, 0)
-        root = int(np.frombuffer(raw, dtype="<u4")[0])
-        nb = contrib.shape[0]
-        code = np.frombuffer(reader.read(os.path.join(index_dir, NAV_CODES_FILE), nb, root * nb), dtype=np.uint8)
-        return {root: float(contrib[np.arange(nb), code].sum())}, [root], nb
-    hi_e = N_ENTRIES_USED or n_entries
-    entry_ids, entry_scores, rows, spent = rank_table(
-        reader, os.path.join(index_dir, entries_file), n_entries, 0, hi_e,
-        contrib, blocks, keep, always=0, g=g, n_lead=n_lead)
-    dist_bytes += spent
-    root = int(entry_ids[0])     # row 0 is the root, always included
-    by_score = np.argsort(-entry_scores)
-    seeds = [int(entry_ids[i]) for i in by_score[:SEED_ENTRIES]] + [root]
-    scored = dict(zip(entry_ids.tolist(), entry_scores.tolist()))
-
-    # leaf medoids grouped under the best entries
-    best_rows = rows[by_score[:groups]]
-    leaf_ids, leaf_scores = [], []
-    for e in sorted(best_rows.tolist()):
-        raw = reader.read(os.path.join(index_dir, ENTRY_GROUPS_FILE), 8, 4 * e)
-        lo, hi = np.frombuffer(raw, dtype="<u4").tolist()
-        if hi <= lo:
-            continue
-        ids, scores, _, spent = rank_table(reader, os.path.join(index_dir, leaves_file), n_leaves, lo, hi,
-                                           contrib, blocks, take, g=g, n_lead=n_lead)
-        leaf_ids.append(ids)
-        leaf_scores.append(scores)
-        dist_bytes += spent
-    if leaf_ids:
-        leaf_ids = np.concatenate(leaf_ids)
-        leaf_scores = np.concatenate(leaf_scores)
-        for u, s in zip(leaf_ids.tolist(), leaf_scores.tolist()):
-            scored.setdefault(u, s)
-        for i in np.argsort(-leaf_scores)[:DEEP_SEEDS]:
-            seeds.append(int(leaf_ids[i]))
-    return scored, seeds, dist_bytes
-
-
-# ----------------------------------------------------------------------
-# Graph walk
-# ----------------------------------------------------------------------
-_pread = pread
-_add_reduce = np.add.reduce
-_compress = itertools.compress
-
-
-def graph_walk(reader, index_dir, q, width, top_k, hdr, deadline=None, stopped=None):
-    """Best-first search keeping the `width` best candidates. Returns the ids
-    and navigation scores of every vector we scored (in the order they were
-    scored) and the dist_bytes."""
-    nav_m, nav_bits, decoder = hdr["nav_m"], hdr["nav_bits"], hdr["gap_decoder"]
-    nav_bytes = nav_m * nav_bits // 8
-    slots_path = os.path.join(index_dir, ADJ_SLOTS_FILE)
-    codes_path = os.path.join(index_dir, NAV_CODES_FILE)
-
-    if "nav_cb" in hdr:
-        nav_codebook, codebook_bytes = hdr["nav_cb"], 0     # counted with the meta file
-    else:
-        nav_codebook, codebook_bytes = read_codebook(reader, os.path.join(index_dir, NAV_CODEBOOK_FILE),
-                                                     nav_m, nav_bits)
-    lut = lookup_table(nav_codebook, q[hdr["perm_nav"]])
-    dist_bytes = codebook_bytes
-    tab = adc_table(lut, nav_bits)
-    all_bytes = np.arange(nav_bytes)
-    contrib, tests, (last_runs, last_cols) = staged_read_plan(tab, width)
-    if USE_PARENT:
-        ptests, (plast_runs, plast_cols) = parent_read_plan(contrib, width)
-        # every parent stage reads one byte per candidate: take a leaner loop for it
-        lean = [(runs[0][0], contrib[runs[0][0]], rest_cols, base, b)
-                for runs, cols, rest_cols, base, b in ptests
-                if len(runs) == 1 and runs[0][1] == 1 and cols.size == 1]
-        lean = lean if len(lean) == len(ptests) else None
-        lean_l = None if lean is None else [(c, crow.tolist(), rest_cols, base, b) for c, crow, rest_cols, base, b in lean]
-        lean_cols = None if lean is None else np.array([t[0] for t in lean])
-    else:
-        lean = None
-    cfd = None           # fd of the codes file, taken the first time the lean loop needs it
-    full_codes = {}      # nav codes we read whole this query (parents for the rule above)
-    # one slot per vector; if every part of a split file holds whole slots, no
-    # slot crosses two parts and it can be read from its part directly
-    s_starts, s_fds, _ = reader.open(slots_path)
-    slot_first = [s // ADJ_SLOT_BYTES for s in s_starts]
-    direct = all(s % ADJ_SLOT_BYTES == 0 for s in s_starts)
-
-    scored, seeds, spent = pick_seeds(reader, index_dir, contrib, width, hdr)
-    dist_bytes += spent
-
-    # stop model (wide or narrow one)
-    stop_at = stop_threshold(width)
-    if SKIP_STOP or ("nav_cb" in hdr and width < STOP_MIN_WIDTH):
-        model = None
-        every = 1 << 60
-    elif width >= WIDE_FROM:
-        model = read_stop_model(reader, os.path.join(index_dir, STOP_MODEL_FILE))
-        every = STOP_EVERY
-    elif "nav_cb" in hdr:
-        model = read_stop_model(reader, os.path.join(index_dir, STOP_SMALL_FILE))
-        every = NARROW_STOP_EVERY_LOW if width <= STOP_TUNE_MAX_WIDTH else NARROW_STOP_EVERY
-        miss = SMALL_STOP_MISS * min(1.0, SMALL_STOP_REF / width) ** SMALL_STOP_EXP
-        stop_at = math.log((1 - miss) / miss)
-    else:
-        model = read_stop_model(reader, os.path.join(index_dir, NARROW_STOP_FILE))
-        every = NARROW_STOP_EVERY
-    state = StopState(scored.values())
-    h100 = state.heaps[100]
-
-    # best = min-heap of the `width` best (score, id) in the candidate list
-    # frontier = max-heap of candidates not expanded yet
-    # bar = the `width` best scores seen so far (also the ones we did not push)
-    best, frontier = [], []
-    considered, expanded = set(), set()
-
-    def consider(u, s):
-        considered.add(u)
-        if len(best) < width:
-            heapq.heappush(best, (s, u))
-            heapq.heappush(frontier, (-s, u))
-        elif s > best[0][0]:
-            heapq.heapreplace(best, (s, u))
-            heapq.heappush(frontier, (-s, u))
-
-    # dict.fromkeys drops duplicate seeds but keeps their order
-    for u in dict.fromkeys(seeds):
-        consider(u, scored[u])
-    bar_w = max(top_k, int(math.ceil(width * BAR_FRAC)))
-    bar = sorted(scored.values(), reverse=True)[:bar_w]
-    heapq.heapify(bar)
-
-    step = -1
-    skipped = 0          # neighbours dropped by the staged reads
-    cost_cap = WALK_COST_CAP or math.inf
-    dist_weight = C / FLOAT32_VECTOR_BYTES
-    while frontier:
-        if deadline is not None and time.perf_counter() >= deadline:
-            if stopped is not None:
-                stopped[0] = True
-            break
-        if reader.bytes_read + dist_weight * dist_bytes >= cost_cap:
-            break
-        neg, v = heapq.heappop(frontier)
-        step += 1
-        if len(best) >= width and -neg < best[0][0]:
-            break        # not in the candidate list anymore, so nothing better is left
-        if model is not None and step % every == 0:
-            inputs = state.inputs(step, len(scored) + skipped, -neg)
-            if stop_score(model, inputs) >= stop_at:
-                break
-            if (EARLY_PATIENCE_FRAC and width >= EARLY_STOP_MIN
-                    and (step - state.last[10]) >= int(EARLY_PATIENCE_FRAC * width)):
-                break
-        if v in expanded:
-            continue
-        expanded.add(v)
-
-        if direct:
-            i = bisect_right(slot_first, v) - 1
-            fd, off = s_fds[i], (v - slot_first[i]) * ADJ_SLOT_BYTES
-            head = _pread(fd, 1, off)
-            if len(head) != 1:
-                raise IOError(f"short read from {slots_path} at slot {v}")
-            length = head[0]
-            packed = _pread(fd, length, off + 1) if length else b""
-            if len(packed) != length:
-                raise IOError(f"short read from {slots_path} at slot {v}")
-            reader.bytes_read += 1 + length
-        else:
-            length = reader.read(slots_path, 1, v * ADJ_SLOT_BYTES)[0]
-            packed = reader.read(slots_path, length, v * ADJ_SLOT_BYTES + 1) if length else b""
-        if not length:
-            continue
-        new, known = [], []
-        for u in decode_list(packed, v, decoder):
-            if u not in considered:
-                if u in scored:
-                    known.append(u)      # scored up front, no read needed
-                else:
-                    new.append(u)
-        considered.update(new)
-
-        scores = None
-        pcode = full_codes.get(v) if USE_PARENT else None
-        if new and len(bar) >= bar_w and pcode is not None:
-            # staged reads, unread bytes predicted from the parent's code
-            pc = contrib[all_bytes, pcode]
-            if lean is not None and cfd is None:
-                cfd = reader.fd(codes_path)
-                cfd = -1 if cfd is None else cfd
-            if lean is not None and cfd >= 0:
-                bar0 = bar[0]
-                stg = [(c, crl, base + b * float(_add_reduce(pc[rest_cols]))) for c, crl, rest_cols, base, b in lean_l]
-                nread = 0
-                surv, svals = [], []
-                try:
-                    for u in new:
-                        o = u * nav_bytes
-                        part = 0.0
-                        vals = []
-                        for c, crl, th in stg:
-                            x = _pread(cfd, 1, o + c)[0]
-                            vals.append(x)
-                            part = part + crl[x]
-                            if not (part + th >= bar0):
-                                break
-                        else:
-                            surv.append(u)
-                            svals.append(vals)
-                        nread += len(vals)
-                except IndexError:
-                    raise IOError(f"short read from {codes_path}") from None
-                reader.bytes_read += nread
-                dist_bytes += nread
-                skipped += len(new) - len(surv)
-                new = surv
-                if new:
-                    codes = np.empty((len(new), nav_bytes), dtype=np.uint8)
-                    codes[:, lean_cols] = np.array(svals, dtype=np.uint8)
-                    rows = np.arange(len(new))
-            else:
-                codes = np.empty((len(new), nav_bytes), dtype=np.uint8)
-                rows = np.arange(len(new))
-                part = 0.0
-                for runs, cols, rest_cols, base, b in ptests:
-                    m = len(new)
-                    raw = reader.read_runs(codes_path, runs, new, nav_bytes)
-                    chunk = np.frombuffer(raw, dtype=np.uint8).reshape(m, cols.size)
-                    dist_bytes += m * cols.size
-                    codes[rows[:, None], cols] = chunk
-                    part = part + contrib[cols, chunk].sum(axis=1)
-                    go = part + (base + b * float(pc[rest_cols].sum())) >= bar[0]
-                    new = [u for u, ok in zip(new, go.tolist()) if ok]
-                    skipped += m - len(new)
-                    if not new:
-                        break
-                    rows = rows[go]
-                    part = part[go]
-            if new:
-                m = len(new)
-                raw = reader.read_runs(codes_path, plast_runs, new, nav_bytes)
-                codes[rows[:, None], plast_cols] = np.frombuffer(raw, dtype=np.uint8).reshape(m, plast_cols.size)
-                dist_bytes += m * plast_cols.size
-                codes = codes[rows]
-                scores = tab[all_bytes, codes].reshape(m, -1).cumsum(axis=1)[:, -1]
-        elif new and len(bar) >= bar_w:
-            # staged reads, drop neighbours that can't make it into the list
-            codes = np.empty((len(new), nav_bytes), dtype=np.uint8)
-            rows = np.arange(len(new))
-            part = 0.0
-            for runs, cols, lift in tests:
-                m = len(new)
-                raw = reader.read_runs(codes_path, runs, new, nav_bytes)
-                chunk = np.frombuffer(raw, dtype=np.uint8).reshape(m, cols.size)
-                dist_bytes += m * cols.size
-                codes[rows[:, None], cols] = chunk
-                part = part + contrib[cols, chunk].sum(axis=1)
-                go = part + lift >= bar[0]
-                new = [u for u, ok in zip(new, go.tolist()) if ok]
-                skipped += m - len(new)
-                if not new:
-                    break
-                rows = rows[go]
-                part = part[go]
-            if new:
-                m = len(new)
-                raw = reader.read_runs(codes_path, last_runs, new, nav_bytes)
-                codes[rows[:, None], last_cols] = np.frombuffer(raw, dtype=np.uint8).reshape(m, last_cols.size)
-                dist_bytes += m * last_cols.size
-                # add up in byte order, same as reading the whole code
-                codes = codes[rows]
-                scores = tab[all_bytes, codes].reshape(m, -1).cumsum(axis=1)[:, -1]
-        elif new:
-            raw = reader.read_at(codes_path, nav_bytes, new, nav_bytes)
-            codes = np.frombuffer(raw, dtype=np.uint8).reshape(len(new), nav_bytes)
-            dist_bytes += len(new) * nav_bytes
-            scores = tab[all_bytes, codes].reshape(len(new), -1).cumsum(axis=1)[:, -1]
-
-        if new:
-            if USE_PARENT:
-                for u, c in zip(new, codes):
-                    full_codes[u] = c
-            for u, s in zip(new, scores.tolist()):
-                scored[u] = s
-                if len(bar) < bar_w:
-                    heapq.heappush(bar, s)
-                elif s > bar[0]:
-                    heapq.heapreplace(bar, s)
-                if len(h100) < 100 or s > h100[0]:     # otherwise it changes nothing
-                    state.add(s, step)
-                if len(best) < width:
-                    heapq.heappush(best, (s, u))
-                    heapq.heappush(frontier, (-s, u))
-                elif s > best[0][0]:
-                    heapq.heapreplace(best, (s, u))
-                    heapq.heappush(frontier, (-s, u))
-        for u in known:
-            consider(u, scored[u])
-
-    ids = np.fromiter(scored.keys(), dtype=np.int64, count=len(scored))
-    scores = np.fromiter(scored.values(), dtype=np.float32, count=len(scored))
-    return ids, scores, dist_bytes
-
-
-
-# ----------------------------------------------------------------------
-# bottom2 layout: one small meta file read up front
-# ----------------------------------------------------------------------
-META_FIXED = 4 + 2 + 2 + 2 + GAP_CLASSES + DIMENSION     # magic, counts, gap lengths, perm
-NAV_CB_BYTES = 32 * 16 * 2 + 2 * 32                       # int8 centroids + f16 scales
-NAV_CB4_BYTES = 32 * 16 * 2 // 2 + 2 * 32                 # int4 centroids + f16 scales
-
-
-def encode_codebook4(codebook):
-    # int4 (-7..7, stored +8 in a nibble) times a float16 scale per subspace
-    scales = (np.abs(codebook).max(axis=(1, 2)) / 7.0).astype(np.float16)
-    scales[scales == 0] = 1.0
-    v = np.clip(np.rint(codebook / scales.astype(np.float32)[:, None, None]), -7, 7).astype(np.int64) + 8
-    flat = v.reshape(-1)
-    return (flat[0::2] | (flat[1::2] << 4)).astype(np.uint8).tobytes() + scales.tobytes()
-
-
-def decode_codebook4(raw, m=32, ksub=16, dsub=2):
-    n = m * ksub * dsub
-    b = np.frombuffer(raw, dtype=np.uint8, count=n // 2)
-    v = np.empty(n, dtype=np.int64)
-    v[0::2] = b & 15
-    v[1::2] = b >> 4
-    scales = np.frombuffer(raw, dtype=np.float16, offset=n // 2, count=m).astype(np.float32)
-    return (v - 8).reshape(m, ksub, dsub).astype(np.float32) * scales[:, None, None]
-
-
-def read_meta(reader, index_dir):
-    """Reads meta.bin (one read). Returns hdr dict and the dist_bytes of what
-    the query compares against right away (codebook, entry codes) plus the
-    two scale vectors (they get multiplied with the query)."""
-    path = os.path.join(index_dir, META_FILE)
-    raw = reader.read_file(path)
-    magic = int.from_bytes(raw[0:4], "little")
-    n_small = int.from_bytes(raw[4:6], "little")
-    n_entries = int.from_bytes(raw[6:8], "little")
-    n_leaves = int.from_bytes(raw[8:10], "little")
-    if magic not in (META_MAGIC, META_MAGIC4):
-        raise ValueError(f"{index_dir} has no bottom2 meta file")
-    pos = 10
-    lengths = [int(x) for x in raw[pos:pos + GAP_CLASSES]]
-    pos += GAP_CLASSES
-    perm = np.frombuffer(raw, dtype=np.uint8, count=DIMENSION, offset=pos).astype(np.int64)
-    pos += DIMENSION
-    cb_bytes = NAV_CB4_BYTES if magic == META_MAGIC4 else NAV_CB_BYTES
-    if magic == META_MAGIC4:
-        nav_cb = decode_codebook4(raw[pos:pos + cb_bytes])
-    else:
-        nav_cb = decode_codebook(raw[pos:pos + cb_bytes], 32, 4)
-    pos += cb_bytes
-    ref_scale = np.frombuffer(raw, dtype="<f2", count=DIMENSION, offset=pos).astype(np.float32)
-    pos += 2 * DIMENSION
-    sq8_scale = np.frombuffer(raw, dtype="<f2", count=DIMENSION, offset=pos).astype(np.float32)
-    pos += 2 * DIMENSION
-    e_ids = np.frombuffer(raw, dtype="<u4", count=n_small, offset=pos).astype(np.int64)
-    pos += 4 * n_small
-    e_codes = np.frombuffer(raw, dtype=np.uint8, count=n_small * 16, offset=pos).reshape(n_small, 16)
-    hdr = {"dim": DIMENSION, "nav_m": 32, "nav_bits": 4, "ref_m": 32, "ref_bits": 4,
-           "entries": n_entries, "leaves": n_leaves, "perm_nav": perm, "gap_lengths": lengths,
-           "gap_decoder": gap_decoder(lengths), "nav_cb": nav_cb, "ref_scale": ref_scale,
-           "sq8_scale": sq8_scale, "e_ids": e_ids, "e_codes": e_codes}
-    dist = cb_bytes + 2 * DIMENSION + 2 * DIMENSION + n_small * 16
-    return hdr, dist
-
-
-def sq2_lut(q, ref_scale):
-    # lut[j, c] for the 2-bit-per-dimension residual code (low 2 bits = even dim)
-    a = (q * ref_scale)[:, None] * GAUSS_LEVELS[None, :]          # 64 x 4
-    c = np.arange(16)
-    return (a[0::2][:, c & 3] + a[1::2][:, c >> 2]).astype(np.float64)
-
-
-def ref_codebook_sq2(ref_scale):
-    cb = np.empty((32, 16, 2))
-    c = np.arange(16)
-    cb[:, :, 0] = ref_scale[0::2, None] * GAUSS_LEVELS[c & 3][None, :]
-    cb[:, :, 1] = ref_scale[1::2, None] * GAUSS_LEVELS[c >> 2][None, :]
-    return cb
-
-
-def f16_up(x):
-    # float16 values >= x (so int8 copies never clip more than with x)
-    h = np.asarray(x, dtype=np.float32).astype(np.float16)
-    low = h.astype(np.float32) < x
-    h[low] = np.nextafter(h[low], np.float16(np.inf))
-    return h
-
-
-def truncate_stop_model(src, dst, n_keep):
-    raw = open(src, "rb").read()
-    nt = int.from_bytes(raw[:2], "little")
-    depth = raw[2] & 127
-    ni = raw[3]
-    assert raw[2] & 128, "packed model expected"
-    inner, leaves = (1 << depth) - 1, 1 << depth
-    n = nt * inner
-    o = 4 + 4 * ni
-    grid = raw[4:o]
-    nib = np.frombuffer(raw, dtype=np.uint8, count=(n + 1) // 2, offset=o)
-    split = np.stack([nib >> 4, nib & 15], axis=1).ravel()[:n]
-    o += (n + 1) // 2
-    code = raw[o:o + n]
-    o += n
-    scale = raw[o:o + 2]
-    vals = raw[o + 2:o + 2 + nt * leaves]
-    bias = raw[o + 2 + nt * leaves:o + 4 + nt * leaves]
-    m = n_keep * inner
-    sp = split[:m]
-    if m % 2:
-        sp = np.r_[sp, 0]
-    nib2 = ((sp[0::2] << 4) | sp[1::2]).astype(np.uint8).tobytes()
-    out = n_keep.to_bytes(2, "little") + bytes([raw[2], ni]) + grid + nib2 + code[:m] + scale \
-        + vals[:n_keep * leaves] + bias
-    with open(dst, "wb") as f:
-        f.write(out)
-
-
-def small_entries(Xs, nav_codes, root, n_small, seed, sample=200_000):
-    # n_small entry points: medoids of a spherical k-means on a sample, root first
-    n = Xs.shape[0]
-    rng = np.random.default_rng(seed)
-    rows = np.sort(rng.choice(n, min(n, sample), replace=False))
-    x = normalize_rows(np.asarray(Xs[rows]))
-    centres, label = spherical_kmeans(x, n_small - 1, 25, rng)
-    ids = [int(root)]
-    for c in range(centres.shape[0]):
-        members = np.flatnonzero(label == c)
-        if members.size == 0:
-            continue
-        best = members[np.argmax(x[members] @ centres[c])]
-        if int(rows[best]) != int(root):
-            ids.append(int(rows[best]))
-    ids = np.array(ids, dtype=np.int64)
-    return ids, np.asarray(nav_codes[ids])
-
-
-def _fresh(path):
-    # never write through a symlink (experiment folders link to shared files)
-    if os.path.islink(path):
-        os.remove(path)
-    return path
-
-
-def repack_index(Xs, src, out, n_entries=32, seed=2026, log=print, nav4=False, int8=True):
-    """Writes the bottom2 files into `out` from a stock index in `src` and the
-    vectors in internal order Xs. Big unchanged files (adjacency, nav codes,
-    id map, wide-search tables) are expected in out already (or copied)."""
-    os.makedirs(out, exist_ok=True)
-    n = Xs.shape[0]
-    hraw = open(os.path.join(src, HEADER_FILE), "rb").read()
-    fields = np.frombuffer(hraw, dtype=np.int32, count=HEADER_FIELDS)
-    n_stock_entries, n_leaves = int(fields[8]), int(fields[10])
-    perm = np.frombuffer(hraw, dtype=np.uint8, offset=HEADER_FIELDS * 4, count=DIMENSION).astype(np.int64)
-    lengths = np.frombuffer(hraw, dtype=np.uint8, offset=HEADER_FIELDS * 4 + 2 * DIMENSION, count=GAP_CLASSES)
-    cb_raw = open(os.path.join(src, NAV_CODEBOOK_FILE), "rb").read()
-    assert len(cb_raw) == NAV_CB_BYTES
-    nav_cb = decode_codebook(cb_raw, 32, 4)
-    eta = ANISO_ETA
-    if nav4:
-        cb_raw = encode_codebook4(nav_cb)
-        nav_cb = decode_codebook4(cb_raw)
-        codes = np.memmap(_fresh(os.path.join(out, NAV_CODES_FILE)), dtype=np.uint8, mode="w+", shape=(n, 16))
-        for s in range(0, n, 1 << 17):
-            x = normalize_rows(np.asarray(Xs[s:s + (1 << 17)]))
-            codes[s:s + x.shape[0]] = aniso_encode(x[:, perm], x[:, perm], nav_cb, 4, eta)
-        codes.flush()
-        del codes
-        log("int4-codebook navigation codes written")
-        nav_codes = np.memmap(os.path.join(out, NAV_CODES_FILE), dtype=np.uint8, mode="r", shape=(n, 16))
-    else:
-        nav_codes = np.memmap(os.path.join(src, NAV_CODES_FILE), dtype=np.uint8, mode="r", shape=(n, 16))
-    # residual scale per dimension from a sample
-    rng = np.random.default_rng(seed + 11)
-    rows = np.sort(rng.choice(n, min(n, 200_000), replace=False))
-    x = normalize_rows(np.asarray(Xs[rows]))
-    r = x - pq_reconstruct(nav_cb, 4, perm, np.asarray(nav_codes[rows]))
-    ref_scale = f16_up(r.std(axis=0)).astype(np.float32)
-    cb = ref_codebook_sq2(ref_scale)
-    ident = np.arange(DIMENSION)
-    ref = np.memmap(_fresh(os.path.join(out, REF2_FILE)), dtype=np.uint8, mode="w+", shape=(n, 16))
-    chunk = 1 << 17
-    for s in range(0, n, chunk):
-        x = normalize_rows(np.asarray(Xs[s:s + chunk]))
-        r = x - pq_reconstruct(nav_cb, 4, perm, np.asarray(nav_codes[s:s + chunk]))
-        ref[s:s + x.shape[0]] = aniso_encode(r, x, cb, 4, eta)
-    ref.flush()
-    del ref
-    log("residual codes written")
-    # int8 copies with float16 scales
-    if not int8:
-        log("int8 copies: kept")
-    srows = np.sort(np.random.default_rng(seed + 4).choice(n, min(n, 1_000_000), replace=False))
-    scale = (np.abs(np.asarray(Xs[srows])).max(axis=0) / 127.0).astype(np.float32)
-    scale[scale == 0] = 1.0
-    scale = f16_up(scale).astype(np.float32)
-    fine_scale = (scale / 254.0).astype(np.float32)
-    o8 = np.memmap(_fresh(os.path.join(out, SQ8H_FILE)), dtype=np.int8, mode="w+", shape=(n, DIMENSION)) if int8 else None
-    o8r = np.memmap(_fresh(os.path.join(out, SQ8RH_FILE)), dtype=np.int8, mode="w+", shape=(n, DIMENSION)) if int8 else None
-    for s in (range(0, n, 1 << 20) if int8 else []):
-        x = np.asarray(Xs[s:s + (1 << 20)])
-        q8 = sq8(x, scale)
-        o8[s:s + x.shape[0]] = q8
-        o8r[s:s + x.shape[0]] = sq8_residual(x, q8, scale, fine_scale)
-    if int8:
-        o8.flush()
-        o8r.flush()
-    del o8, o8r
-    log("int8 copies written")
-    # small entry table
-    root = int(np.frombuffer(open(os.path.join(src, ENTRIES_FILE), "rb").read(4), dtype="<u4")[0])
-    e_ids, e_codes = small_entries(Xs, nav_codes, root, n_entries, seed + 12)
-    with open(_fresh(os.path.join(out, META_FILE)), "wb") as f:
-        f.write((META_MAGIC4 if nav4 else META_MAGIC).to_bytes(4, "little"))
-        f.write(int(e_ids.size).to_bytes(2, "little"))
-        f.write(n_stock_entries.to_bytes(2, "little"))
-        f.write(n_leaves.to_bytes(2, "little"))
-        f.write(lengths.astype(np.uint8).tobytes())
-        f.write(perm.astype(np.uint8).tobytes())
-        f.write(cb_raw)
-        f.write(ref_scale.astype("<f2").tobytes())
-        f.write(scale.astype("<f2").tobytes())
-        f.write(e_ids.astype("<u4").tobytes())
-        f.write(np.ascontiguousarray(e_codes, dtype=np.uint8).tobytes())
-    here = os.path.dirname(os.path.abspath(__file__))
-    truncate_stop_model(os.path.join(here, NARROW_STOP_FILE), _fresh(os.path.join(out, STOP_SMALL_FILE)), 16)
-    log(f"meta {os.path.getsize(os.path.join(out, META_FILE))} bytes, {e_ids.size} entries")
-
-# ----------------------------------------------------------------------
-# Refinement / re-rank helpers
-# ----------------------------------------------------------------------
-def database_rows(reader, path, ids):
-    # internal ids -> database rows (4 bytes each, read in id order)
-    order = np.argsort(ids, kind="stable")
-    raw = reader.read_at(path, 4, ids[order].tolist(), 4)
-    rows = np.empty(ids.size, dtype=np.int64)
-    rows[order] = np.frombuffer(raw, dtype="<u4")
-    return rows
-
-
-def final_margins(width):
-    # (refine margin, rerank margin). narrow searches are limited by the walk
-    # more than by the final order, so they gate harder
-    if width < DEEP_WIDTH:
-        return REFINE_MARGIN_NARROW, RERANK_MARGIN_NARROW
-    return REFINE_MARGIN, RERANK_MARGIN
-
-
-def top_indices(scores, k):
-    # indices of the k largest scores (any order)
-    if k >= scores.size:
-        return np.arange(scores.size)
-    return np.argpartition(-scores, k - 1)[:k]
-
-
-def _clip_lin(x, x0, y0, slope, lo, hi):
-    return float(min(hi, max(lo, y0 - slope * (x - x0))))
-
-
-def adaptive_refine_margin(s10, width):
-    if width < ADP2_WIDTH:
-        return final_margins(width)[0]
-    return _clip_lin(s10, ADP2_M_X0, ADP2_M_Y0, ADP2_M_SLOPE, ADP2_M_LO, ADP2_M_HI)
-
-
-def adaptive_refine_cap(s10, width):
-    # None below L=1000 (the 1.5L + margin filter is left as-is).
-    if width < ADP2_WIDTH:
-        return None
-    return int(round(_clip_lin(s10, ADP2_C_X0, ADP2_C_Y0, ADP2_C_SLOPE, ADP2_C_LO, ADP2_C_HI)))
-
-
-def adaptive_rerank_margin(s10, width):
-    if width < ADP2_WIDTH:
-        return final_margins(width)[1]
-    return _clip_lin(s10, ADP2_R_X0, ADP2_R_Y0, ADP2_R_SLOPE, ADP2_R_LO, ADP2_R_HI)
-
-
 def refine_set(scores, width, top_k):
     # the 1.5 * L best navigation scores, only those near the k-th best
-    factor = REFINE_FACTOR_NARROW if width < RF_NARROW_WIDTH else REFINE_FACTOR
-    keep = top_indices(scores, max(top_k, math.ceil(factor * width)))
+    keep = top_indices(scores, max(top_k, math.ceil(REFINE_FACTOR * width)))
     if keep.size <= top_k:
         return keep
     kth = np.partition(scores[keep], keep.size - top_k)[keep.size - top_k]
@@ -1699,6 +1222,56 @@ def refine_set(scores, width, top_k):
     if cap is not None and keep.size > cap:
         keep = keep[np.argpartition(-scores[keep], cap - 1)[:cap]]
     return keep
+
+
+def clip_line(x, x0, y0, slope, lo, hi):
+    return float(min(hi, max(lo, y0 - slope * (x - x0))))
+
+
+def adaptive_refine_margin(s10, width):
+    if width < ADAPTIVE_FROM:
+        return REFINE_MARGIN
+    return clip_line(s10, *REFINE_MARGIN_LINE)
+
+
+def adaptive_refine_cap(s10, width):
+    # None (no cap) below ADAPTIVE_FROM
+    if width < ADAPTIVE_FROM:
+        return None
+    return int(round(clip_line(s10, *REFINE_CAP_LINE)))
+
+
+def adaptive_rerank_margin(s10, width):
+    if width < ADAPTIVE_FROM:
+        return RERANK_MARGIN
+    return clip_line(s10, *RERANK_MARGIN_LINE)
+
+
+def residual_lut(q, ref_scale):
+    # lut[j, c] for the residual code: 2 bits per dimension, 4 levels of a
+    # gaussian times the dimension's scale (low 2 bits = even dimension)
+    a = (q * ref_scale)[:, None] * GAUSS_LEVELS[None, :]          # 64 x 4
+    c = np.arange(16)
+    return (a[0::2][:, c & 3] + a[1::2][:, c >> 2]).astype(np.float64)
+
+
+def top_indices(scores, k):
+    # indices of the k largest scores (any order)
+    if k >= scores.size:
+        return np.arange(scores.size)
+    return np.argpartition(-scores, k - 1)[:k]
+
+
+# ----------------------------------------------------------------------
+# Step 4: rerank helpers
+# ----------------------------------------------------------------------
+def database_rows(reader, path, ids):
+    # index ids -> database rows (4 bytes each, read in id order)
+    order = np.argsort(ids, kind="stable")
+    raw = reader.read_at(path, 4, ids[order].tolist(), 4)
+    rows = np.empty(ids.size, dtype=np.int64)
+    rows[order] = np.frombuffer(raw, dtype="<u4")
+    return rows
 
 
 def boundary_split(scores, k, margin):
@@ -1740,6 +1313,26 @@ def fine_scores(int8_score, residual, q, fine_scale):
 # ----------------------------------------------------------------------
 # Index building
 # ----------------------------------------------------------------------
+# The build runs in stages. Each one leaves its output in <index_dir>.work
+# with a .done file, so a crashed build picks up where it stopped:
+#   partition  k-means leaves over the database (only used to find candidates)
+#   reorder    copy of the database with each leaf's vectors stored together;
+#              this is also the index's own numbering (index id i = row
+#              order[i]), which keeps neighbour ids close -> small gaps
+#   knn        96 candidate neighbours per vector, from its 64 nearest leaves
+#   prune      robust prune (DiskANN) to at most 48 neighbours
+#   reverse    the incoming edges of every vector
+#   merge      forward + reverse edges, pruned again
+#   codes      navigation codebook (PQ) and the code of every vector
+#   entries    entry points: medoids of super-clusters of the leaves
+#   connect    makes every vector reachable from the root
+# Then the index files are written into <index_dir>.building, which is
+# renamed to index_dir at the very end.
+ADJ_FILE = "adj.i32"                      # plain padded neighbour lists (work folder only)
+NAV_CODEBOOK_FILE = "nav_codebook.i8"     # stored navigation codebook (work folder only)
+ANISO_ETA = 8.0                           # extra weight of PQ error along the vector direction
+
+
 def default_build_params(num_records):
     # ~600 vectors per partition leaf (32768 leaves at 20M)
     n_leaves = 2 ** int(round(math.log2(max(num_records / 600.0, 16))))
@@ -1749,22 +1342,19 @@ def default_build_params(num_records):
         "knn": 96,                # candidates per vector before pruning
         "near_leaves": 64,        # leaves searched for each vector's candidates
         "knn_chunk": 131072,      # vectors per chunk in the candidate search
-        "descent_iters": 0,       # NN-descent passes (off by default)
-        "descent_fanout": 16,
-        "sparsify_alpha": 1.05,   # bottom1: second prune of the merged lists (None = off)
         "alpha": 1.2,             # robust prune alpha
-        "keep_nearest": 0,        # always keep this many nearest candidates
+        "sparsify_alpha": 1.05,   # second, stricter prune of the merged lists (None = off)
         "reverse_cap": 48,        # max incoming edges looked at per vector
         "nav_m": 32,              # navigation code 32 x 4 bits = 16 bytes
         "nav_bits": 4,
-        "ref_m": 32,              # refinement code, same shape
+        "ref_m": 32,              # residual dimension order, stored in header.bin
         "ref_bits": 4,
         "aniso_eta": ANISO_ETA,
-        "entries": 256,           # entry points
+        "entries": 256,           # entry points (super-clusters of the leaves)
+        "small_entries": 32,      # entry points stored in meta.bin
         "partition_leaves": n_leaves,
         "partition_sample": int(min(num_records, 64 * n_leaves)),
         "partition_iters": 10,
-        "partition_cache": None,  # folder with leaves_<K>.f32 + assign_<K>.i32 to reuse
         "pq_sample": int(min(num_records, 200_000)),
         "pq_iters": 25,
         "threads": 4,
@@ -1775,81 +1365,9 @@ def default_build_params(num_records):
     }
 
 
-def part_names(path):
-    names = []
-    while os.path.exists(f"{path}{PART_SUFFIX}{len(names):03d}"):
-        names.append(f"{path}{PART_SUFFIX}{len(names):03d}")
-    return names
-
-
-def file_size(path):
-    # size of a file, or the summed size of its parts if it is split
-    if os.path.exists(path):
-        return os.path.getsize(path)
-    names = part_names(path)
-    if not names:
-        raise FileNotFoundError(path)
-    return sum(os.path.getsize(name) for name in names)
-
-
-def index_candidates(db_path, index_path=None):
-    # Where the index may be: the given path, next to the database, or in the
-    # repo next to this file (Git LFS), each also one folder deeper (a
-    # downloaded folder often ends up inside a folder of the same name).
-    name = os.path.basename(os.path.splitext(db_path)[0]) + "_index"
-    here = os.path.dirname(os.path.abspath(__file__))
-    roots = [os.path.splitext(db_path)[0] + "_index",
-             os.path.join(here, REPO_INDEX_DIR), os.path.join(here, name),
-             os.path.join(os.getcwd(), REPO_INDEX_DIR), os.path.join(os.getcwd(), name)]
-    if index_path:
-        roots.insert(0, index_path)
-    folders = []
-    for root in roots:
-        for folder in (root, os.path.join(root, name)):
-            if folder not in folders:
-                folders.append(folder)
-    return folders
-
-
-def index_is_complete(index_dir, num_records):
-    try:
-        with open(os.path.join(index_dir, HEADER_FILE), "rb") as f:
-            raw = f.read(HEADER_FIELDS * 4)
-    except FileNotFoundError:
-        return False
-    if raw.startswith(LFS_POINTER):
-        raise RuntimeError(f"{index_dir} holds Git LFS pointers, not the index files. "
-                           f"Run `git lfs install && git lfs pull` in the repo.")
-    fields = np.frombuffer(raw, dtype=np.int32)
-    if fields.size < HEADER_FIELDS or fields[0] != INDEX_MAGIC or fields[1] != num_records:
-        return False
-    dim = int(fields[2])
-    nav_bytes = int(fields[4]) * int(fields[5]) // 8
-    ref_bytes = int(fields[6]) * int(fields[7]) // 8
-
-    def size(name):
-        return file_size(os.path.join(index_dir, name))
-
-    try:
-        checks = [
-            size(ADJ_SLOTS_FILE) == num_records * ADJ_SLOT_BYTES,
-            size(ID_MAP_FILE) == num_records * 4,
-            size(SQ8H_FILE) == num_records * dim,
-            size(SQ8RH_FILE) == num_records * dim,
-            size(NAV_CODES_FILE) == num_records * nav_bytes,
-            size(REF2_FILE) == num_records * 16,
-            size(META_FILE) > 1000,
-            size(STOP_SMALL_FILE) > 4,
-        ]
-    except FileNotFoundError:
-        return False
-    return all(checks)
-
-
 def build_index(db_path, index_dir, params=None, log=print):
-    """Builds the index for db_path into index_dir. Every stage leaves its
-    output in <index_dir>.work with a .done file, so a crashed build picks up
-    where it stopped. index_dir is only replaced at the very end."""
+    """Builds the index for db_path into index_dir (stages above). index_dir
+    is only replaced at the very end."""
     started = time.time()
     num_records = os.path.getsize(db_path) // ROW_BYTES
     p = default_build_params(num_records)
@@ -1880,24 +1398,22 @@ def build_index(db_path, index_dir, params=None, log=print):
 
     R = p["degree"]
     note(f"{num_records:,} rows; degree {R} pruned from {p['knn']} candidates in {p['near_leaves']} leaves; "
-         f"alpha {p['alpha']}; codes {p['nav_m']}x{p['nav_bits']}b + {p['ref_m']}x{p['ref_bits']}b")
+         f"alpha {p['alpha']}; navigation code {p['nav_m']}x{p['nav_bits']}b")
 
     run_stage("partition", stage_partition, X, p, w, note)
     run_stage("reorder", stage_reorder, X, p, w, note)
-    # from here on we work on the reordered copy (internal ids)
+    # from here on we work on the reordered copy (index ids)
     Xs = np.memmap(w("sorted.f32"), dtype=np.float32, mode="r", shape=(num_records, DIMENSION))
     run_stage("knn", stage_knn, Xs, p, w, note, assign_file="sorted_assign.i32",
               centroids_file="sorted_centroids.f32")
-    run_stage("descent", stage_descent, Xs, p, w, note)
     run_stage("prune", stage_prune, Xs, p, w, note)
     run_stage("reverse", stage_reverse, num_records, p, w, note)
     run_stage("merge", stage_merge, Xs, p, w, note)
     run_stage("codes", stage_codes, Xs, p, w, note)
     run_stage("entries", stage_entries, Xs, p, w, note)
     run_stage("connect", stage_connect, Xs, p, w, note)
-    run_stage("deep_entries", stage_deep_entries, Xs, p, w, note)
 
-    # pack everything into <index_dir>.building, then rename it.
+    # write the index files into <index_dir>.building, then rename it.
     # stage outputs are copied (not moved) so a crash here can still resume
     tmp = index_dir.rstrip(os.sep) + ".building"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -1906,37 +1422,16 @@ def build_index(db_path, index_dir, params=None, log=print):
     degrees, gap_lengths = write_adjacency(adj, tmp)
     del adj
     perms = np.load(w("perms.npy"))
-    n_entries = int(np.load(w("entries.npy")).size)
-    n_leaves = int(np.load(w("leaves.npy")))
-    write_header(os.path.join(tmp, HEADER_FILE), num_records, R, p, n_entries, id_bits(num_records),
+    entries = np.load(w("entries.npy"))
+    n_leaves = int((np.load(w("medoids.npy")) >= 0).sum())
+    write_header(os.path.join(tmp, HEADER_FILE), num_records, R, p, int(entries.size), id_bits(num_records),
                  perms[0], perms[1], n_leaves, gap_lengths)
-    for name in (NAV_CODES_FILE, REF_CODES_FILE, ENTRIES_FILE, ENTRY_GROUPS_FILE, ENTRY_LEAVES_FILE):
-        if os.path.exists(w(name)):
-            shutil.copyfile(w(name), os.path.join(tmp, name))
+    shutil.copyfile(w(NAV_CODES_FILE), os.path.join(tmp, NAV_CODES_FILE))
     order = np.fromfile(w("order.i32"), dtype=np.int32)
     order.astype("<u4").tofile(os.path.join(tmp, ID_MAP_FILE))
-    del Xs     # int8 copies are written by repack_index (float16 scales)
-    for name in (NAV_CODEBOOK_FILE, REF_CODEBOOK_FILE):
-        shutil.copyfile(w(name), os.path.join(tmp, name))
-    # the same entry / leaf tables cut in 4-byte and 1-byte blocks
-    for g, entries_name, leaves_name in ((STAGE_GROUP, ENTRIES_Q_FILE, ENTRY_LEAVES_Q_FILE),
-                                         (1, ENTRIES_B_FILE, ENTRY_LEAVES_B_FILE)):
-        write_block_table(os.path.join(tmp, ENTRIES_FILE), os.path.join(tmp, entries_name), g)
-        if os.path.exists(os.path.join(tmp, ENTRY_LEAVES_FILE)):
-            write_block_table(os.path.join(tmp, ENTRY_LEAVES_FILE), os.path.join(tmp, leaves_name), g)
     shutil.copyfile(p["stop_model"], os.path.join(tmp, STOP_MODEL_FILE))
-    shutil.copyfile(p["stop_model_narrow"], os.path.join(tmp, NARROW_STOP_FILE))
-    # bottom2 layout: meta file, small entry table, 2-bit residual code,
-    # int8 copies with float16 scales; then drop what queries no longer read
-    Xs = np.memmap(w("sorted.f32"), dtype=np.float32, mode="r", shape=(num_records, DIMENSION))
-    repack_index(Xs, tmp, tmp, n_entries=p.get("small_entries", 32), seed=p["seed"],
-                 log=note, nav4=p.get("nav4", False))
+    write_query_files(Xs, tmp, w, perms[0], gap_lengths, int(entries[0]), int(entries.size), n_leaves, p, note)
     del Xs
-    for name in (REF_CODES_FILE, REF_CODEBOOK_FILE, SQ8_FILE, SQ8R_FILE, SQ8_SCALE_FILE, SQ8R_SCALE_FILE,
-                 ENTRIES_FILE, ENTRIES_Q_FILE, ENTRIES_B_FILE, ENTRY_GROUPS_FILE, ENTRY_LEAVES_FILE,
-                 ENTRY_LEAVES_Q_FILE, ENTRY_LEAVES_B_FILE, NARROW_STOP_FILE, NAV_CODEBOOK_FILE):
-        if os.path.exists(os.path.join(tmp, name)):
-            os.remove(os.path.join(tmp, name))
 
     total_bytes = 0
     for f in os.listdir(tmp):
@@ -1976,100 +1471,20 @@ def write_header(path, num_records, degree, p, n_entries, n_id_bits, perm_nav, p
         f.write(np.asarray(gap_lengths, dtype=np.uint8).tobytes())
 
 
-def write_sq8(X, out_dir, seed, sample=1_000_000, chunk=1 << 20):
-    # int8 copy: scale per dimension = max |x| over a sample / 127 (rare
-    # bigger values get clipped). The residual layer uses scale / 254.
-    n = X.shape[0]
-    rows = np.sort(np.random.default_rng(seed).choice(n, min(n, sample), replace=False))
-    scale = (np.abs(np.asarray(X[rows])).max(axis=0) / 127.0).astype(np.float32)
-    scale[scale == 0] = 1.0
-    fine_scale = (scale / 254.0).astype(np.float32)
-    out = np.memmap(os.path.join(out_dir, SQ8_FILE), dtype=np.int8, mode="w+", shape=X.shape)
-    res = np.memmap(os.path.join(out_dir, SQ8R_FILE), dtype=np.int8, mode="w+", shape=X.shape)
-    for s in range(0, n, chunk):
-        x = np.asarray(X[s:s + chunk])
-        q8 = sq8(x, scale)
-        out[s:s + chunk] = q8
-        res[s:s + chunk] = sq8_residual(x, q8, scale, fine_scale)
-    out.flush()
-    res.flush()
-    scale.tofile(os.path.join(out_dir, SQ8_SCALE_FILE))
-    fine_scale.tofile(os.path.join(out_dir, SQ8R_SCALE_FILE))
-
-
-def sq8(x, scale):
-    return np.clip(np.rint(x / scale), -127, 127).astype(np.int8)
-
-
-def sq8_residual(x, q8, scale, fine_scale):
-    # what the int8 copy misses, in steps of fine_scale. If some coordinate
-    # doesn't fit (the int8 copy clipped it) the row is marked with -128
-    e = (x.astype(np.float64) - q8.astype(np.float64) * scale) / fine_scale
-    r = np.clip(np.rint(e), -127, 127).astype(np.int8)
-    r[(np.abs(e) > 127.5).any(axis=1), 0] = -128
-    return r
-
-
-def write_adjacency(adj, out_dir, chunk=1 << 14):
-    # gap code lengths are fitted on a sample of 200k lists
-    n = adj.shape[0]
-    sample = np.sort(np.random.default_rng(0).choice(n, min(n, 200_000), replace=False))
-    rows = np.asarray(adj[sample]).astype(np.int64)
-    gaps_up, gaps_down, n_up, degree = list_gaps(sample, rows)
-    k = np.arange(rows.shape[1])
-    used = np.concatenate([k < n_up[:, None], k < (degree - n_up)[:, None]], axis=1)
-    gaps = np.concatenate([gaps_up, gaps_down], axis=1)[used]
-    classes = np.frexp(gaps.astype(np.float64))[1]
-    counts = np.bincount(classes, minlength=GAP_CLASSES)[:GAP_CLASSES]
-    lengths = gap_code_lengths(counts)
-
-    degree = np.zeros(n, dtype=np.int64)
-    slots = np.memmap(os.path.join(out_dir, ADJ_SLOTS_FILE), dtype=np.uint8, mode="w+",
-                      shape=(n, ADJ_SLOT_BYTES))
-    for s in range(0, n, chunk):
-        rows = np.asarray(adj[s:s + chunk]).astype(np.int64)
-        nodes = np.arange(s, s + rows.shape[0], dtype=np.int64)
-        data, nbytes = encode_lists(nodes, rows, lengths)
-        while nbytes.size and nbytes.max() >= ADJ_SLOT_BYTES:
-            # list too long for its slot (rare hub): drop its last neighbour
-            for r in np.flatnonzero(nbytes >= ADJ_SLOT_BYTES):
-                rows[r, np.flatnonzero(rows[r] >= 0)[-1]] = -1
-            data, nbytes = encode_lists(nodes, rows, lengths)
-        slots[s:s + rows.shape[0]] = slot_block(data, nbytes)
-        degree[s:s + rows.shape[0]] = (rows >= 0).sum(axis=1)
-    slots.flush()
-    return degree, lengths
-
-
-def slot_block(data, nbytes):
-    # one 128-byte slot per list: length byte, then the list
-    block = np.zeros((nbytes.size, ADJ_SLOT_BYTES), dtype=np.uint8)
-    block[:, 0] = nbytes
-    mask = np.arange(ADJ_SLOT_BYTES - 1)[None, :] < nbytes[:, None]
-    block[:, 1:][mask] = np.frombuffer(data, dtype=np.uint8)
-    return block
-
-
 # ---- build stages. each one is (X, p, w, note): data, params, work path, log ----
+
+
 def stage_partition(X, p, w, note):
     # flat spherical k-means; the leaves are only used to find candidates
     n, k = X.shape[0], p["partition_leaves"]
-    cache = p["partition_cache"]
-    if cache and os.path.exists(os.path.join(cache, f"leaves_{k}.f32")):
-        centroids = np.fromfile(os.path.join(cache, f"leaves_{k}.f32"), dtype=np.float32).reshape(k, DIMENSION)
-        assign = np.fromfile(os.path.join(cache, f"assign_{k}.i32"), dtype=np.int32)
-        if assign.size != n:
-            raise ValueError("partition cache does not match the database")
-        note(f"partition: reusing {k} leaves from {cache}")
-    else:
-        rng = np.random.default_rng(p["seed"])
-        picked = np.sort(rng.choice(n, p["partition_sample"], replace=False))
-        sample = normalize_rows(np.asarray(X[picked]))
-        centroids, _ = spherical_kmeans(sample, k, p["partition_iters"], rng)
-        parts = []
-        for s in range(0, n, 65536):
-            parts.append(assign_to_centroids(normalize_rows(np.asarray(X[s:s + 65536])), centroids))
-        assign = np.concatenate(parts).astype(np.int32)
+    rng = np.random.default_rng(p["seed"])
+    picked = np.sort(rng.choice(n, p["partition_sample"], replace=False))
+    sample = normalize_rows(np.asarray(X[picked]))
+    centroids, _ = spherical_kmeans(sample, k, p["partition_iters"], rng)
+    parts = []
+    for s in range(0, n, 65536):
+        parts.append(assign_to_centroids(normalize_rows(np.asarray(X[s:s + 65536])), centroids))
+    assign = np.concatenate(parts).astype(np.int32)
     centroids.astype(np.float32).tofile(w("partition_centroids.f32"))
     assign.astype(np.int32).tofile(w("partition_assign.i32"))
 
@@ -2228,76 +1643,15 @@ def stage_knn(X, p, w, note, assign_file="partition_assign.i32", centroids_file=
     knn_sim.flush()
 
 
-def stage_descent(X, p, w, note):
-    # NN-descent: merge every candidate list with the lists of its
-    # descent_fanout best candidates (0 passes by default)
-    n, K, f = X.shape[0], p["knn"], p["descent_fanout"]
-    step = 1024
-    for it in range(p["descent_iters"]):
-        src = np.load(w("knn.npy"), mmap_mode="r")
-        src_sim = np.load(w("knn_sim.npy"), mmap_mode="r")
-        dst = np.lib.format.open_memmap(w("knn_next.npy"), mode="w+", dtype=np.int32, shape=(n, K))
-        dst_sim = np.lib.format.open_memmap(w("knn_next_sim.npy"), mode="w+", dtype=np.float16, shape=(n, K))
-        is_new = np.concatenate([np.zeros(K, dtype=bool), np.ones(f * f, dtype=bool)])
-        t0 = time.time()
-
-        def work(s):
-            e = min(s + step, n)
-            cur = np.asarray(src[s:e])
-            cur_sim = np.where(cur >= 0, np.asarray(src_sim[s:e]).astype(np.float32), -np.inf)
-            hop = cur[:, :f].ravel()
-            cand = np.full((hop.size, f), -1, dtype=np.int32)
-            ok = hop >= 0
-            cand[ok] = np.asarray(src[hop[ok], :f])
-            cand = cand.reshape(e - s, f * f)
-            valid = (cand >= 0) & (cand != np.arange(s, e)[:, None])
-            vecs = np.asarray(X[np.where(valid, cand, 0)])
-            sims = np.matmul(vecs, np.asarray(X[s:e])[:, :, None])[:, :, 0]
-            sims[~valid] = -np.inf
-            ids = np.concatenate([cur, cand], axis=1)
-            sim = np.concatenate([cur_sim, sims], axis=1)
-            # sort by id to kill duplicates
-            o = np.argsort(ids, axis=1, kind="stable")
-            ids = np.take_along_axis(ids, o, axis=1)
-            sim = np.take_along_axis(sim, o, axis=1)
-            new = is_new[o]
-            sim[:, 1:][ids[:, 1:] == ids[:, :-1]] = -np.inf
-            top = np.argpartition(-sim, K - 1, axis=1)[:, :K]
-            by_sim = np.argsort(-np.take_along_axis(sim, top, axis=1), axis=1, kind="stable")
-            top = np.take_along_axis(top, by_sim, axis=1)
-            out_sim = np.take_along_axis(sim, top, axis=1)
-            out = np.take_along_axis(ids, top, axis=1)
-            found = np.isfinite(out_sim)
-            out[~found] = -1
-            out_sim[~found] = -1
-            dst[s:e] = out
-            dst_sim[s:e] = out_sim
-            return int((np.take_along_axis(new, top, axis=1) & found).sum())
-
-        replaced = 0
-        with ThreadPoolExecutor(p["threads"]) as ex:
-            for i, r in enumerate(ex.map(work, range(0, n, step))):
-                replaced += r
-                if i % 2000 == 0:
-                    note(f"descent {it + 1}: {min((i + 1) * step, n):,}/{n:,} ({time.time() - t0:.0f}s)")
-        dst.flush()
-        dst_sim.flush()
-        del src, src_sim, dst, dst_sim
-        os.replace(w("knn_next.npy"), w("knn.npy"))
-        os.replace(w("knn_next_sim.npy"), w("knn_sim.npy"))
-        note(f"descent {it + 1}: {replaced / (n * K):.1%} of candidate slots improved ({time.time() - t0:.0f}s)")
-
-
-def robust_prune(X, nodes, cand, cand_sim, R, alpha, keep_nearest=0):
+def robust_prune(X, nodes, cand, cand_sim, R, alpha):
     """DiskANN robust prune for a batch of nodes. cand rows are sorted best
     first, -1 = padding. A candidate is kept only if no kept neighbour is
-    closer to it by the factor alpha (the keep_nearest best are always kept)."""
+    closer to it by the factor alpha."""
     valid = (cand >= 0) & (cand != nodes[:, None])
     Vc = np.asarray(X[np.where(valid, cand, 0)])
     d_pc = np.sqrt(np.maximum(2.0 - 2.0 * cand_sim.astype(np.float32), 0.0))     # node -> candidate
     d_cc = np.sqrt(np.maximum(2.0 - 2.0 * np.matmul(Vc, Vc.transpose(0, 2, 1)), 0.0))  # candidate pairs
     alive = valid.copy()
-    forced = valid & (np.cumsum(valid, axis=1) <= keep_nearest)
     b = nodes.size
     kept = np.full((b, R), -1, dtype=np.int32)
     kept_sim = np.full((b, R), -1.0, dtype=np.float16)
@@ -2308,16 +1662,13 @@ def robust_prune(X, nodes, cand, cand_sim, R, alpha, keep_nearest=0):
         if not has.any():
             break
         sel = rows[has]
-        pick_from = np.where(forced[sel].any(axis=1)[:, None], forced[sel], alive[sel])
-        j = np.argmax(pick_from, axis=1)          # best candidate still alive
+        j = np.argmax(alive[sel], axis=1)          # best candidate still alive
         kept[sel, nk[sel]] = cand[sel, j]
         kept_sim[sel, nk[sel]] = cand_sim[sel, j]
         nk[sel] += 1
-        other = cand[sel] != cand[sel, j][:, None]
-        alive[sel] &= other
-        forced[sel] &= other
+        alive[sel] &= cand[sel] != cand[sel, j][:, None]
         # the 1e-3: float16 sims put near duplicates at distance 0
-        alive[sel] &= ~(alpha * d_cc[sel, j, :] <= d_pc[sel, :] + 1e-3) | forced[sel]
+        alive[sel] &= ~(alpha * d_cc[sel, j, :] <= d_pc[sel, :] + 1e-3)
     return kept, kept_sim
 
 
@@ -2333,7 +1684,7 @@ def stage_prune(X, p, w, note):
     def work(s):
         e = min(s + step, n)
         fwd[s:e], fwd_sim[s:e] = robust_prune(X, np.arange(s, e), np.asarray(knn[s:e]),
-                                              np.asarray(knn_sim[s:e]), R, p["alpha"], p["keep_nearest"])
+                                              np.asarray(knn_sim[s:e]), R, p["alpha"])
 
     with ThreadPoolExecutor(p["threads"]) as ex:
         for i, _ in enumerate(ex.map(work, range(0, n, step))):
@@ -2394,8 +1745,7 @@ def merge_block(X, fwd, fwd_sim, rev, rev_sim, s, e, p):
     sim = np.take_along_axis(sim, order, axis=1)
     sim[~np.isfinite(sim)] = -1.0
     nodes = np.arange(s, e)
-    kept, kept_sim = robust_prune(X, nodes, cand, sim.astype(np.float16), p["degree"], p["alpha"],
-                                  p["keep_nearest"])
+    kept, kept_sim = robust_prune(X, nodes, cand, sim.astype(np.float16), p["degree"], p["alpha"])
     a2 = p.get("sparsify_alpha")
     if a2:
         # second, stricter prune of the merged list: fewer, more spread out
@@ -2433,9 +1783,10 @@ def stage_merge(X, p, w, note):
 
 
 def train_codebooks(X, p):
-    # PQ codebooks for the navigation code and for the residual (refinement)
-    # code, trained on a sample. Returns them already rounded the way they
-    # are stored, so the codes are picked against what queries will see.
+    """Navigation codebook (PQ, trained on a sample) and two dimension
+    orders: the navigation code's and the residual one (header.bin). The
+    codebook comes back rounded the way it is stored, so the codes are
+    picked against what queries will see."""
     n, eta = X.shape[0], p["aniso_eta"]
     rng = np.random.default_rng(p["seed"] + 1)
     picked = np.sort(rng.choice(n, p["pq_sample"], replace=False))
@@ -2446,70 +1797,42 @@ def train_codebooks(X, p):
     c = aniso_encode(sample[:, perm_nav], sample[:, perm_nav], nav_cb, p["nav_bits"], eta)
     residual = sample - pq_reconstruct(nav_cb, p["nav_bits"], perm_nav, c)
     perm_ref = balanced_permutation(residual.var(axis=0), p["ref_m"])
-    ref_cb = train_pq(residual[:, perm_ref], p["ref_m"], 1 << p["ref_bits"], p["pq_iters"], rng)
-    ref_cb = quantize_codebook(ref_cb)
-    return perm_nav, nav_cb, perm_ref, ref_cb
+    return perm_nav, nav_cb, perm_ref
 
 
-def encode_block(x, perm_nav, nav_cb, perm_ref, ref_cb, p):
-    # navigation + refinement codes of normalized rows x
-    eta = p["aniso_eta"]
-    nav = aniso_encode(x[:, perm_nav], x[:, perm_nav], nav_cb, p["nav_bits"], eta)
-    r = x - pq_reconstruct(nav_cb, p["nav_bits"], perm_nav, nav)
-    ref = aniso_encode(r[:, perm_ref], x[:, perm_ref], ref_cb, p["ref_bits"], eta)
-    return nav, ref
+def encode_nav_codes(x, perm_nav, nav_cb, p):
+    # navigation codes of normalized rows x
+    return aniso_encode(x[:, perm_nav], x[:, perm_nav], nav_cb, p["nav_bits"], p["aniso_eta"])
 
 
-def save_codebooks(w, perm_nav, nav_cb, perm_ref, ref_cb):
+def save_codebooks(w, perm_nav, nav_cb, perm_ref):
     with open(w(NAV_CODEBOOK_FILE), "wb") as f:
         f.write(encode_codebook(nav_cb))
-    with open(w(REF_CODEBOOK_FILE), "wb") as f:
-        f.write(encode_codebook(ref_cb))
     np.save(w("perms.npy"), np.stack([perm_nav, perm_ref]).astype(np.int64))
 
 
 def stage_codes(X, p, w, note):
     n = X.shape[0]
-    perm_nav, nav_cb, perm_ref, ref_cb = train_codebooks(X, p)
+    perm_nav, nav_cb, perm_ref = train_codebooks(X, p)
     nav_bytes = p["nav_m"] * p["nav_bits"] // 8
-    ref_bytes = p["ref_m"] * p["ref_bits"] // 8
     nav = np.memmap(w(NAV_CODES_FILE), dtype=np.uint8, mode="w+", shape=(n, nav_bytes))
-    ref = np.memmap(w(REF_CODES_FILE), dtype=np.uint8, mode="w+", shape=(n, ref_bytes))
     for s in range(0, n, 262144):
         x = normalize_rows(np.asarray(X[s:s + 262144]))
-        nav[s:s + x.shape[0]], ref[s:s + x.shape[0]] = encode_block(x, perm_nav, nav_cb, perm_ref, ref_cb, p)
+        nav[s:s + x.shape[0]] = encode_nav_codes(x, perm_nav, nav_cb, p)
     nav.flush()
-    ref.flush()
-    save_codebooks(w, perm_nav, nav_cb, perm_ref, ref_cb)
+    save_codebooks(w, perm_nav, nav_cb, perm_ref)
 
 
 def stage_entries(X, p, w, note):
     # entry points from the partition (see hierarchical_entries)
-    n = X.shape[0]
     centroids = np.fromfile(w("sorted_centroids.f32"), dtype=np.float32).reshape(-1, DIMENSION)
     assign = np.fromfile(w("sorted_assign.i32"), dtype=np.int32)
     medoids = leaf_medoids(X, centroids, assign)
     sizes = np.bincount(assign, minlength=centroids.shape[0])
-    entries, group = hierarchical_entries(X, centroids, sizes, medoids, p["entries"], p["seed"] + 2)
+    entries = hierarchical_entries(X, centroids, sizes, medoids, p["entries"], p["seed"] + 2)
     np.save(w("medoids.npy"), medoids)
-    np.save(w("leaf_group.npy"), group)
     np.save(w("entries.npy"), entries)
-    nav_bytes = p["nav_m"] * p["nav_bits"] // 8
-    nav = np.memmap(w(NAV_CODES_FILE), dtype=np.uint8, mode="r", shape=(n, nav_bytes))
-    write_entries(entries, nav, w(ENTRIES_FILE))
     note(f"entries: {entries.size} super-cluster medoids over {int((medoids >= 0).sum()):,} leaves")
-
-
-def stage_deep_entries(Xs, p, w, note):
-    # the leaf medoid table under the entries
-    n = Xs.shape[0]
-    entries = np.load(w("entries.npy"))
-    nav_bytes = p["nav_m"] * p["nav_bits"] // 8
-    nav = np.memmap(w(NAV_CODES_FILE), dtype=np.uint8, mode="r", shape=(n, nav_bytes))
-    count = write_leaf_table(np.load(w("medoids.npy")), np.load(w("leaf_group.npy")), entries.size, nav,
-                             w(ENTRY_GROUPS_FILE), w(ENTRY_LEAVES_FILE))
-    np.save(w("leaves.npy"), np.int64(count))
-    note(f"deep entries: {count:,} leaf medoids under {entries.size} entries")
 
 
 def leaf_medoids(X, centroids, assign, chunk=1 << 18):
@@ -2533,8 +1856,7 @@ def hierarchical_entries(X, centroids, sizes, medoids, n_entries, seed):
     """Cluster the leaf centroids (weighted by leaf size) into n_entries
     super-clusters. The entry of a super-cluster is the medoid of its leaf
     closest to the super-cluster centre. The root (entry 0) is the entry
-    closest to the mean direction. Returns the entries and for every leaf
-    the index of its entry (-1 for empty leaves)."""
+    closest to the mean direction. Returns the entries, root first."""
     rng = np.random.default_rng(seed)
     leaves = np.flatnonzero(medoids >= 0)
     unit = normalize_rows(centroids[leaves])
@@ -2546,61 +1868,14 @@ def hierarchical_entries(X, centroids, sizes, medoids, n_entries, seed):
     vec[order] = normalize_rows(np.asarray(X[ids[order]]))
     sim = np.einsum("ij,ij->i", vec, centres[label])
     by_label = np.lexsort((-sim, label))
-    first = by_label[np.r_[True, label[by_label][1:] != label[by_label][:-1]]]
-    present = label[first]                 # super-clusters that have members
+    first = by_label[np.r_[True, label[by_label][1:] != label[by_label][:-1]]]   # one per super-cluster
     entries = ids[first].astype(np.int64)
     mean = (unit * weight[:, None]).sum(axis=0, keepdims=True).astype(np.float32)
     mean = normalize_rows(mean)[0]
     c_root = int(np.argmax(vec[first] @ mean))
     # root first, the others keep their order
-    perm = np.r_[c_root, np.delete(np.arange(present.size), c_root)]
-    entries = entries[perm]
-    slot = np.full(centres.shape[0], -1, dtype=np.int64)
-    slot[present[perm]] = np.arange(present.size)
-    group = np.full(medoids.size, -1, dtype=np.int64)
-    group[leaves] = slot[label]
-    return entries.astype(np.int32), group
-
-
-def write_code_table(path, ids, codes):
-    # ids, then the first halves of the codes, then the second halves
-    half = codes.shape[1] // 2
-    with open(path, "wb") as f:
-        f.write(np.asarray(ids, dtype="<u4").tobytes())
-        f.write(np.ascontiguousarray(codes[:, :half]).tobytes())
-        f.write(np.ascontiguousarray(codes[:, half:]).tobytes())
-
-
-def write_entries(entries, nav_codes, path):
-    codes = np.asarray(nav_codes[np.asarray(entries, dtype=np.int64)])
-    write_code_table(path, entries, codes)
-
-
-def write_leaf_table(medoids, group, n_entries, nav_codes, groups_path, leaves_path):
-    # leaf medoids grouped by entry, plus where each group starts
-    leaves = np.flatnonzero(medoids >= 0)
-    g = group[leaves]
-    order = np.argsort(g, kind="stable")
-    ids = medoids[leaves][order]
-    starts = np.zeros(n_entries + 1, dtype="<u4")
-    starts[1:] = np.cumsum(np.bincount(g, minlength=n_entries))
-    starts.tofile(groups_path)
-    write_code_table(leaves_path, ids, np.asarray(nav_codes[ids]))
-    return int(ids.size)
-
-
-def write_block_table(src, dst, g):
-    # same table but the codes cut in blocks of g bytes (block k = bytes
-    # g*k .. g*k+g-1 of every code), so a query can read one block of all rows
-    raw = np.fromfile(src, dtype=np.uint8)
-    count = raw.size // (ID_BYTES + 16)
-    first = raw[count * ID_BYTES:count * (ID_BYTES + 8)].reshape(count, 8)
-    second = raw[count * (ID_BYTES + 8):].reshape(count, 8)
-    codes = np.concatenate([first, second], axis=1)
-    with open(dst, "wb") as f:
-        f.write(raw[:count * ID_BYTES].tobytes())
-        for k in range(16 // g):
-            f.write(np.ascontiguousarray(codes[:, g * k:g * k + g]).tobytes())
+    perm = np.r_[c_root, np.delete(np.arange(first.size), c_root)]
+    return entries[perm].astype(np.int32)
 
 
 def stage_connect(X, p, w, note):
@@ -2694,8 +1969,275 @@ def stage_connect(X, p, w, note):
 
 
 # ----------------------------------------------------------------------
+# Writing the index files
+# ----------------------------------------------------------------------
+
+
+def write_adjacency(adj, out_dir, chunk=1 << 14):
+    # gap code lengths are fitted on a sample of 200k lists
+    n = adj.shape[0]
+    sample = np.sort(np.random.default_rng(0).choice(n, min(n, 200_000), replace=False))
+    rows = np.asarray(adj[sample]).astype(np.int64)
+    gaps_up, gaps_down, n_up, degree = list_gaps(sample, rows)
+    k = np.arange(rows.shape[1])
+    used = np.concatenate([k < n_up[:, None], k < (degree - n_up)[:, None]], axis=1)
+    gaps = np.concatenate([gaps_up, gaps_down], axis=1)[used]
+    classes = np.frexp(gaps.astype(np.float64))[1]
+    counts = np.bincount(classes, minlength=GAP_CLASSES)[:GAP_CLASSES]
+    lengths = gap_code_lengths(counts)
+
+    degree = np.zeros(n, dtype=np.int64)
+    slots = np.memmap(os.path.join(out_dir, ADJ_SLOTS_FILE), dtype=np.uint8, mode="w+",
+                      shape=(n, ADJ_SLOT_BYTES))
+    for s in range(0, n, chunk):
+        rows = np.asarray(adj[s:s + chunk]).astype(np.int64)
+        nodes = np.arange(s, s + rows.shape[0], dtype=np.int64)
+        data, nbytes = encode_lists(nodes, rows, lengths)
+        while nbytes.size and nbytes.max() >= ADJ_SLOT_BYTES:
+            # list too long for its slot (rare hub): drop its last neighbour
+            for r in np.flatnonzero(nbytes >= ADJ_SLOT_BYTES):
+                rows[r, np.flatnonzero(rows[r] >= 0)[-1]] = -1
+            data, nbytes = encode_lists(nodes, rows, lengths)
+        slots[s:s + rows.shape[0]] = slot_block(data, nbytes)
+        degree[s:s + rows.shape[0]] = (rows >= 0).sum(axis=1)
+    slots.flush()
+    return degree, lengths
+
+
+def slot_block(data, nbytes):
+    # one 128-byte slot per list: length byte, then the list
+    block = np.zeros((nbytes.size, ADJ_SLOT_BYTES), dtype=np.uint8)
+    block[:, 0] = nbytes
+    mask = np.arange(ADJ_SLOT_BYTES - 1)[None, :] < nbytes[:, None]
+    block[:, 1:][mask] = np.frombuffer(data, dtype=np.uint8)
+    return block
+
+
+def gap_code_lengths(counts):
+    # huffman code lengths for the gap classes, at most GAP_CODE_MAX bits
+    counts = np.maximum(np.asarray(counts, dtype=np.int64), 0)
+    counts[1:] = np.maximum(counts[1:], 1)
+    while True:
+        heap = []
+        for c, n in enumerate(counts):
+            if c and n:
+                heap.append((int(n), [c]))
+        heapq.heapify(heap)
+        lengths = [0] * GAP_CLASSES
+        while len(heap) > 1:
+            a = heapq.heappop(heap)
+            b = heapq.heappop(heap)
+            for c in a[1] + b[1]:
+                lengths[c] += 1
+            heapq.heappush(heap, (a[0] + b[0], a[1] + b[1]))
+        if max(lengths) <= GAP_CODE_MAX:
+            return lengths
+        # too long, flatten the counts and try again
+        counts[1:] = counts[1:] // 2 + 1
+
+
+def list_gaps(nodes, nbrs):
+    # padded lists (-1 = empty). neighbours above the node ascending and
+    # below it descending, as gaps going outwards from the node
+    valid = nbrs >= 0
+    up = valid & (nbrs > nodes[:, None])
+    far = np.int64(1) << 40
+    above = np.sort(np.where(up, nbrs, far), axis=1)
+    below = -np.sort(np.where(valid & ~up, -nbrs, far), axis=1)
+    gaps_up = np.diff(np.concatenate([nodes[:, None], above], axis=1), axis=1)
+    gaps_down = -np.diff(np.concatenate([nodes[:, None], below], axis=1), axis=1)
+    return gaps_up, gaps_down, up.sum(axis=1), valid.sum(axis=1)
+
+
+def encode_lists(nodes, nbrs, lengths):
+    # Bit layout of one list: 6 bits degree, 6 bits how many are above the
+    # node, then every gap = class code + the bits under its leading one.
+    # MSB first, padded to whole bytes, empty list = 0 bytes.
+    # Done with numpy for a whole chunk of rows at once (python is too slow
+    # for 20M lists).
+    codes = np.array(canonical_codes(lengths), dtype=np.int64)
+    code_len = np.asarray(lengths, dtype=np.int64)
+    gaps_up, gaps_down, n_up, degree = list_gaps(nodes, nbrs)
+    k = np.arange(nbrs.shape[1])
+    gaps = np.concatenate([gaps_up, gaps_down], axis=1)
+    used = np.concatenate([k < n_up[:, None], k < (degree - n_up)[:, None]], axis=1)
+    gaps = np.where(used, gaps, 1)
+    cls = np.frexp(gaps.astype(np.float64))[1].astype(np.int64)     # bit length of the gap
+
+    # value and bit width of every field (header first)
+    value = (codes[cls] << (cls - 1)) | (gaps - (np.int64(1) << (cls - 1)))
+    width = np.where(used, code_len[cls] + cls - 1, 0)
+    header = (degree << 6) | n_up
+    value = np.concatenate([header[:, None], value], axis=1)
+    width = np.concatenate([np.where(degree > 0, 12, 0)[:, None], width], axis=1)
+
+    row_bytes = (width.sum(axis=1) + 7) // 8
+    row_start = np.concatenate([[0], np.cumsum(row_bytes)[:-1]]) * 8
+    field_start = row_start[:, None] + np.cumsum(width, axis=1) - width
+
+    # write every field bit by bit into one long bit array
+    keep = width > 0
+    v, w, s = value[keep], width[keep], field_start[keep]
+    t = np.arange(int(w.max()) if w.size else 0)
+    bit_on = t[None, :] < w[:, None]
+    bits = (v[:, None] >> np.maximum(w[:, None] - 1 - t[None, :], 0)) & 1
+    stream = np.zeros(int(row_bytes.sum()) * 8, dtype=np.uint8)
+    stream[(s[:, None] + t[None, :])[bit_on]] = bits[bit_on]
+    return np.packbits(stream).tobytes(), row_bytes
+
+
+def write_query_files(Xs, out, w, perm, gap_lengths, root, n_entries, n_leaves, p, log):
+    """Writes the files queries read besides the graph and the navigation
+    codes: the residual codes, the int8 copies, meta.bin and the small stop
+    model. Xs = the vectors in index order, out already holds the
+    navigation codes."""
+    n = Xs.shape[0]
+    seed = p["seed"]
+    eta = ANISO_ETA
+    perm = np.asarray(perm, dtype=np.int64)
+    cb_raw = open(w(NAV_CODEBOOK_FILE), "rb").read()
+    assert len(cb_raw) == NAV_CB_BYTES
+    nav_cb = decode_codebook(cb_raw, NAV_M, NAV_BITS)
+    nav_codes = np.memmap(os.path.join(out, NAV_CODES_FILE), dtype=np.uint8, mode="r", shape=(n, NAV_BYTES))
+
+    # residual code: what the navigation code misses, 2 bits per dimension,
+    # scale per dimension from a sample
+    rng = np.random.default_rng(seed + 11)
+    rows = np.sort(rng.choice(n, min(n, 200_000), replace=False))
+    x = normalize_rows(np.asarray(Xs[rows]))
+    r = x - pq_reconstruct(nav_cb, NAV_BITS, perm, np.asarray(nav_codes[rows]))
+    ref_scale = f16_up(r.std(axis=0)).astype(np.float32)
+    cb = residual_codebook(ref_scale)
+    ref = np.memmap(os.path.join(out, RESIDUAL_FILE), dtype=np.uint8, mode="w+", shape=(n, RESIDUAL_BYTES))
+    chunk = 1 << 17
+    for s in range(0, n, chunk):
+        x = normalize_rows(np.asarray(Xs[s:s + chunk]))
+        r = x - pq_reconstruct(nav_cb, NAV_BITS, perm, np.asarray(nav_codes[s:s + chunk]))
+        ref[s:s + x.shape[0]] = aniso_encode(r, x, cb, 4, eta)
+    ref.flush()
+    del ref
+    log("residual codes written")
+
+    # int8 copies: scale per dimension = max |x| over a sample / 127, as a
+    # float16 rounded up (rare bigger values get clipped). The residual
+    # layer uses scale / 254.
+    srows = np.sort(np.random.default_rng(seed + 4).choice(n, min(n, 1_000_000), replace=False))
+    scale = (np.abs(np.asarray(Xs[srows])).max(axis=0) / 127.0).astype(np.float32)
+    scale[scale == 0] = 1.0
+    scale = f16_up(scale).astype(np.float32)
+    fine_scale = (scale / 254.0).astype(np.float32)
+    o8 = np.memmap(os.path.join(out, INT8_FILE), dtype=np.int8, mode="w+", shape=(n, DIMENSION))
+    o8r = np.memmap(os.path.join(out, INT8_RESIDUAL_FILE), dtype=np.int8, mode="w+", shape=(n, DIMENSION))
+    for s in range(0, n, 1 << 20):
+        x = np.asarray(Xs[s:s + (1 << 20)])
+        q8 = sq8(x, scale)
+        o8[s:s + x.shape[0]] = q8
+        o8r[s:s + x.shape[0]] = sq8_residual(x, q8, scale, fine_scale)
+    o8.flush()
+    o8r.flush()
+    del o8, o8r
+    log("int8 copies written")
+
+    # meta.bin (layout in read_meta) with a small entry table
+    e_ids, e_codes = small_entries(Xs, nav_codes, root, p["small_entries"], seed + 12)
+    with open(os.path.join(out, META_FILE), "wb") as f:
+        f.write(META_MAGIC.to_bytes(4, "little"))
+        f.write(int(e_ids.size).to_bytes(2, "little"))
+        f.write(n_entries.to_bytes(2, "little"))
+        f.write(n_leaves.to_bytes(2, "little"))
+        f.write(np.asarray(gap_lengths, dtype=np.uint8).tobytes())
+        f.write(perm.astype(np.uint8).tobytes())
+        f.write(cb_raw)
+        f.write(ref_scale.astype("<f2").tobytes())
+        f.write(scale.astype("<f2").tobytes())
+        f.write(e_ids.astype("<u4").tobytes())
+        f.write(np.ascontiguousarray(e_codes, dtype=np.uint8).tobytes())
+    truncate_stop_model(p["stop_model_narrow"], os.path.join(out, SMALL_STOP_FILE), 16)
+    log(f"meta {os.path.getsize(os.path.join(out, META_FILE))} bytes, {e_ids.size} entries")
+
+
+def small_entries(Xs, nav_codes, root, n_small, seed, sample=200_000):
+    # n_small entry points: medoids of a spherical k-means on a sample, root first
+    n = Xs.shape[0]
+    rng = np.random.default_rng(seed)
+    rows = np.sort(rng.choice(n, min(n, sample), replace=False))
+    x = normalize_rows(np.asarray(Xs[rows]))
+    centres, label = spherical_kmeans(x, n_small - 1, 25, rng)
+    ids = [int(root)]
+    for c in range(centres.shape[0]):
+        members = np.flatnonzero(label == c)
+        if members.size == 0:
+            continue
+        best = members[np.argmax(x[members] @ centres[c])]
+        if int(rows[best]) != int(root):
+            ids.append(int(rows[best]))
+    ids = np.array(ids, dtype=np.int64)
+    return ids, np.asarray(nav_codes[ids])
+
+
+def f16_up(x):
+    # float16 values >= x (so int8 copies never clip more than with x)
+    h = np.asarray(x, dtype=np.float32).astype(np.float16)
+    low = h.astype(np.float32) < x
+    h[low] = np.nextafter(h[low], np.float16(np.inf))
+    return h
+
+
+def residual_codebook(ref_scale):
+    cb = np.empty((32, 16, 2))
+    c = np.arange(16)
+    cb[:, :, 0] = ref_scale[0::2, None] * GAUSS_LEVELS[c & 3][None, :]
+    cb[:, :, 1] = ref_scale[1::2, None] * GAUSS_LEVELS[c >> 2][None, :]
+    return cb
+
+
+def sq8(x, scale):
+    return np.clip(np.rint(x / scale), -127, 127).astype(np.int8)
+
+
+def sq8_residual(x, q8, scale, fine_scale):
+    # what the int8 copy misses, in steps of fine_scale. If some coordinate
+    # doesn't fit (the int8 copy clipped it) the row is marked with -128
+    e = (x.astype(np.float64) - q8.astype(np.float64) * scale) / fine_scale
+    r = np.clip(np.rint(e), -127, 127).astype(np.int8)
+    r[(np.abs(e) > 127.5).any(axis=1), 0] = -128
+    return r
+
+
+def truncate_stop_model(src, dst, n_keep):
+    raw = open(src, "rb").read()
+    nt = int.from_bytes(raw[:2], "little")
+    depth = raw[2] & 127
+    ni = raw[3]
+    assert raw[2] & 128, "packed model expected"
+    inner, leaves = (1 << depth) - 1, 1 << depth
+    n = nt * inner
+    o = 4 + 4 * ni
+    grid = raw[4:o]
+    nib = np.frombuffer(raw, dtype=np.uint8, count=(n + 1) // 2, offset=o)
+    split = np.stack([nib >> 4, nib & 15], axis=1).ravel()[:n]
+    o += (n + 1) // 2
+    code = raw[o:o + n]
+    o += n
+    scale = raw[o:o + 2]
+    vals = raw[o + 2:o + 2 + nt * leaves]
+    bias = raw[o + 2 + nt * leaves:o + 4 + nt * leaves]
+    m = n_keep * inner
+    sp = split[:m]
+    if m % 2:
+        sp = np.r_[sp, 0]
+    nib2 = ((sp[0::2] << 4) | sp[1::2]).astype(np.uint8).tobytes()
+    out = n_keep.to_bytes(2, "little") + bytes([raw[2], ni]) + grid + nib2 + code[:m] + scale \
+        + vals[:n_keep * leaves] + bias
+    with open(dst, "wb") as f:
+        f.write(out)
+
+
+# ----------------------------------------------------------------------
 # k-means / PQ helpers
 # ----------------------------------------------------------------------
+
+
 def normalize_rows(x):
     norms = np.linalg.norm(x, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -2864,8 +2406,6 @@ def pq_reconstruct(codebook, bits, perm, codes):
 # ----------------------------------------------------------------------
 # Cost and recall helpers (use them to check your own numbers)
 # ----------------------------------------------------------------------
-C = 100                     # exchange rate between computation and bytes
-FLOAT32_VECTOR_BYTES = 256  # 64 * 4
 
 
 def peak_rss_mb():

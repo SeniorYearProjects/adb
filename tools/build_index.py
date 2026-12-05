@@ -20,8 +20,8 @@ from threadpoolctl import threadpool_limits
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vec_db  # noqa: E402
 
-CORES = os.cpu_count()
-POOLED = {"stage_partition", "stage_knn", "stage_descent", "stage_prune", "stage_merge", "stage_codes"}
+CORES = min(os.cpu_count(), 64)    # numpy's OpenBLAS (pip wheels) crashes with more than 64 threads
+POOLED = {"stage_partition", "stage_knn", "stage_prune", "stage_merge", "stage_codes"}
 BLOCK = 262144      # rows per block, same as stage_codes
 job = {}            # set before forking, the workers read it
 maps = {}
@@ -100,7 +100,7 @@ def prune_block(s):
     e = min(s + j["step"], j["n"])
     knn, knn_sim = mapped(j["knn"], "r"), mapped(j["knn_sim"], "r")
     kept, kept_sim = vec_db.robust_prune(j["X"], np.arange(s, e), np.asarray(knn[s:e]), np.asarray(knn_sim[s:e]),
-                                         j["R"], j["alpha"], j["keep_nearest"])
+                                         j["R"], j["alpha"])
     mapped(j["fwd"], "r+")[s:e] = kept
     mapped(j["fwd_sim"], "r+")[s:e] = kept_sim
     return e - s
@@ -110,7 +110,7 @@ def stage_prune_parallel(X, p, w, note):
     n, R = X.shape[0], p["degree"]
     np.lib.format.open_memmap(w("fwd.npy"), mode="w+", dtype=np.int32, shape=(n, R)).flush()
     np.lib.format.open_memmap(w("fwd_sim.npy"), mode="w+", dtype=np.float16, shape=(n, R)).flush()
-    job.update(X=X, n=n, R=R, step=p["chunk_rows"], alpha=p["alpha"], keep_nearest=p["keep_nearest"],
+    job.update(X=X, n=n, R=R, step=p["chunk_rows"], alpha=p["alpha"],
                knn=w("knn.npy"), knn_sim=w("knn_sim.npy"), fwd=w("fwd.npy"), fwd_sim=w("fwd_sim.npy"))
     pool_map(prune_block, range(0, n, p["chunk_rows"]), note, "prune", 500)
     job.clear()
@@ -137,21 +137,20 @@ def stage_merge_parallel(X, p, w, note):
 def encode_block(lo):
     j = job
     x = vec_db.normalize_rows(np.asarray(j["X"][lo:lo + BLOCK]))
-    nav, ref = vec_db.encode_block(x, *j["books"], j["p"])
-    for path, codes in ((j["nav_path"], nav), (j["ref_path"], ref)):
-        out = np.memmap(path, dtype=np.uint8, mode="r+", shape=(j["n"], codes.shape[1]))
-        out[lo:lo + x.shape[0]] = codes
-        out.flush()
+    perm_nav, nav_cb, _ = j["books"]
+    codes = vec_db.encode_nav_codes(x, perm_nav, nav_cb, j["p"])
+    out = np.memmap(j["nav_path"], dtype=np.uint8, mode="r+", shape=(j["n"], codes.shape[1]))
+    out[lo:lo + x.shape[0]] = codes
+    out.flush()
     return x.shape[0]
 
 
 def stage_codes_parallel(X, p, w, note):
     n = X.shape[0]
     books = vec_db.train_codebooks(X, p)
-    nav_path, ref_path = w(vec_db.NAV_CODES_FILE), w(vec_db.REF_CODES_FILE)
+    nav_path = w(vec_db.NAV_CODES_FILE)
     np.memmap(nav_path, dtype=np.uint8, mode="w+", shape=(n, p["nav_m"] * p["nav_bits"] // 8)).flush()
-    np.memmap(ref_path, dtype=np.uint8, mode="w+", shape=(n, p["ref_m"] * p["ref_bits"] // 8)).flush()
-    job.update(X=X, n=n, p=p, books=books, nav_path=nav_path, ref_path=ref_path)
+    job.update(X=X, n=n, p=p, books=books, nav_path=nav_path)
     pool_map(encode_block, range(0, n, BLOCK), note, "codes", 10)
     job.clear()
     vec_db.save_codebooks(w, *books)
