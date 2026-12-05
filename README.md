@@ -101,7 +101,15 @@ Every recall target (0.75 to 0.99) is reached on every one of the 60 sets by one
 
 ## Files
 
-- `vec_db.py` - everything: build, search, cost counters
+- `vec_db.py` - the `VecDB` class (the project interface), cost and recall helpers
+- `vecsearch/` - the index code used by `VecDB`:
+  - `config.py` - constants: file names, file layouts, tuned settings
+  - `storage.py` - finding the index, `DiskReader` (counts every byte read)
+  - `codes.py` - navigation codebook, scoring tables, neighbour list decoding
+  - `search.py` - the query steps: meta file, graph walk, learned stop, refine, rerank helpers
+  - `build.py` - `build_index` and its stages
+  - `index_files.py` - writing the index files
+  - `quantization.py` - k-means / PQ helpers for the build
 - `stop_model.bin`, `stop_model_narrow.bin` - learned stop rules used by the search
 - `index/` - the built index for the 20M database (Git LFS)
 - `tools/` - faster build scripts, `split_index.py`, `check_split.py`, `evaluate.py` (optional)

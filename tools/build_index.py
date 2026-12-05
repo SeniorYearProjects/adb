@@ -19,6 +19,7 @@ from threadpoolctl import threadpool_limits
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import vec_db  # noqa: E402
+from vecsearch import build, quantization  # noqa: E402
 
 CORES = min(os.cpu_count(), 64)    # numpy's OpenBLAS (pip wheels) crashes with more than 64 threads
 POOLED = {"stage_partition", "stage_knn", "stage_prune", "stage_merge", "stage_codes"}
@@ -164,18 +165,22 @@ def with_blas_threads(fn, n):
 
 
 def patch_vec_db(wrap=None):
-    # swap in the parallel stages, then give each stage its BLAS threads
+    # swap in the parallel stages, then give each stage its BLAS threads.
+    # build_index looks the stages up in vecsearch.build, and the k-means
+    # helpers look assign_to_centroids up in vecsearch.quantization, so
+    # those are the modules patched.
     if wrap is None:
         wrap = lambda fn, n, name: with_blas_threads(fn, n)  # noqa: E731
-    vec_db.assign_to_centroids = assign_parallel
-    vec_db.stage_knn = stage_knn_parallel
-    vec_db.stage_prune = stage_prune_parallel
-    vec_db.stage_merge = stage_merge_parallel
-    vec_db.stage_codes = stage_codes_parallel
-    for name in dir(vec_db):
+    build.assign_to_centroids = assign_parallel
+    quantization.assign_to_centroids = assign_parallel
+    build.stage_knn = stage_knn_parallel
+    build.stage_prune = stage_prune_parallel
+    build.stage_merge = stage_merge_parallel
+    build.stage_codes = stage_codes_parallel
+    for name in dir(build):
         if name.startswith("stage_"):
             threads = 1 if name in POOLED else CORES
-            setattr(vec_db, name, wrap(getattr(vec_db, name), threads, name))
+            setattr(build, name, wrap(getattr(build, name), threads, name))
 
 
 if __name__ == "__main__":
