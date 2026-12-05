@@ -25,7 +25,7 @@ TARGETS = (0.75, 0.80, 0.85, 0.90, 0.95, 0.98, 0.99)
 PENALTY = 7.12e9
 
 
-def ground_truth(db_path, queries, k=10, block=1_000_000):
+def ground_truth(db_path, queries, k=10, block=200_000):
     rows = os.path.getsize(db_path) // 256
     X = np.memmap(db_path, dtype=np.float32, mode="r", shape=(rows, 64))
     q = queries / np.linalg.norm(queries, axis=1, keepdims=True)
