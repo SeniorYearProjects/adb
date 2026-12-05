@@ -1,0 +1,108 @@
+# ADB project - semantic search
+
+Top-10 cosine search over 20M vectors (64-d float32). The index is a graph
+stored on disk. The knob is the search width `L`.
+
+## 1. Setup
+
+```bash
+git lfs install            # once per machine, before cloning
+git clone <repo link>
+cd adb
+python3 -m venv .venv
+source .venv/bin/activate
+pip install numpy scipy threadpoolctl
+```
+
+Searching needs only numpy (Linux, macOS or Windows).
+
+## 2. The index
+
+The index (5.84 GB) is **in this repo**, in `index/`, stored with Git LFS.
+Nothing has to be downloaded, moved or joined: the code finds `index/` next
+to `vec_db.py` by itself, wherever the database file is.
+
+`adj_slots.bin` (2.56 GB) is over the 2 GB Git LFS file limit, so it is stored as
+`adj_slots.bin.part000` and `adj_slots.bin.part001` (1.28 GB each). The code reads the two
+parts as one file (same bytes, same counters). Every other file is at most 1.28 GB
+and is stored whole. Files: `header.bin`, `meta.bin`, `id_map.u32`, `nav_codes.u8`,
+`ref_sq2.u8`, `sq8h.i8`, `sq8rh.i8`, `stop_model.bin`, `stop_narrow_small.bin`.
+
+If the clone was made without Git LFS, `index/` only holds small pointer
+files. Fix it with:
+
+```bash
+git lfs install
+git lfs pull
+```
+
+Check: `cd index && sha256sum -c SHA256SUMS`.
+
+The database we used is the course generator output:
+`sha256 0112f0ac8292ae7bea224ea7a46c928fcdc59beecb0056eb96d1c8d8e372e3df`.
+
+The Google Drive copy of the previous submission's index is NOT this index; use the
+one in this repo.
+
+## 3. Run
+
+```python
+import numpy as np
+from vec_db import VecDB
+
+db = VecDB(database_file_path="data/OpenSubtitles_en_20M_emb_64.dat", new_db=False)
+results, bytes_read, dist_bytes = db.retrieve(queries, width, top_k=10)
+```
+
+`new_db=True` (the default) also works: it finds the index in `index/` and
+does not build it again. The index is only built when no complete index for
+this database is found.
+
+**The 7 knob values (L):**
+`136, 216, 360, 1000, 2400, 9000, 22000`
+
+They are not one width per target: for each target (0.75 to 0.99) the evaluator takes the
+cheapest of the 7 runs that reaches it. `136` covers 0.75 and 0.80. `9000` covers 0.98 when
+`2400` falls short and 0.99 on most query sets; `22000` is there for the sets where `9000`
+misses 0.99.
+
+They are not hard-coded in the search: `retrieve(queries, width)` uses whatever width
+the evaluator passes. `tools/evaluate.py` and `tools/check_split.py` use the list above
+(`WIDTHS`).
+
+Keep `stop_model.bin` and `stop_model_narrow.bin` next to `vec_db.py` (they are
+in the repo; the build copies them into the index, queries read the copies in `index/`).
+
+## 4. Our results
+
+500 queries per set, 40 query sets: q1234, q5, q777, seven random seeds and 30 more sets
+(seeds 1001 to 1030) made the same way as the course's query generator, with exact top-10
+ground truth. AWS c7i.48xlarge, warm OS cache, one process per query set (40 at a time,
+one core each) running the 7 widths in a row. Recall is per query set; the cost column is
+for q1234.
+
+| L | recall@10 (q1234) | min recall (40 sets) | mean recall (40 sets) | cost / query (q1234) | slowest query (40 sets) | peak memory (40 sets) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 136 | 0.8216 | 0.7886 | 0.8152 | 33,492 | 0.04 s | 38 MB |
+| 216 | 0.8800 | 0.8394 | 0.8666 | 41,987 | 0.04 s | 38 MB |
+| 360 | 0.9208 | 0.8824 | 0.9098 | 58,040 | 0.07 s | 38 MB |
+| 1000 | 0.9610 | 0.9484 | 0.9604 | 97,021 | 0.14 s | 39 MB |
+| 2400 | 0.9854 | 0.9778 | 0.9835 | 166,357 | 0.32 s | 42 MB |
+| 9000 | 0.9958 | 0.9886 | 0.9923 | 305,767 | 0.53 s | 49 MB |
+| 22000 | 0.9962 | 0.9926 | 0.9950 | 459,128 | 0.43 s | 52 MB |
+
+**Score on q1234: 48.76.** Over the 40 query sets the score is 48.66 to 50.40 (mean 48.97).
+Every recall target (0.75 to 0.99) is reached on every one of the 40 sets by one of the 7 widths.
+
+- **Widths are picked for other query sets too:** the 6 lower widths give the lowest mean score over the 40 sets, counting a set that misses a target at one width at the next width that reaches it (as the evaluator does). The last width is picked for safety: at `22000` the lowest recall over the 40 sets is 0.9926 and the mean is 3.6 standard deviations above 0.99.
+- **Time limit:** a query's graph walk stops when its cost (bytes read + distance work, the evaluator's formula) reaches 1,000,000 (`WALK_COST_CAP`). Time follows cost closely, so this caps the time of the hardest queries on any CPU. The slowest query we saw at the final widths was 0.53 s. As a safety net the walk also stops at 2.0 s and the query returns its best answer. Simulating a CPU 5x slower than c7i (time limits divided by 5), some `9000` and `22000` queries reach that stop: mean score 49.00 over the 40 sets, slowest query about 2.1 s, no target missed.
+- **No caching:** every query reads what it needs from disk. Nothing is kept on `self` besides the paths.
+- **Not re-measured for this index:** build time and build peak memory. The index is the previous graph/PQ build pipeline plus the repack step in `vec_db.py`; a from-scratch rebuild has not been re-run.
+
+## Files
+
+- `vec_db.py` - everything: build, search, cost counters
+- `stop_model.bin`, `stop_model_narrow.bin` - learned stop rules used by the search
+- `index/` - the built index for the 20M database (Git LFS)
+- `tools/` - faster build scripts, `split_index.py`, `check_split.py`, `evaluate.py` (optional)
+- `adb_project_generate_dataset.py`, `Project Document.*` - from the course
