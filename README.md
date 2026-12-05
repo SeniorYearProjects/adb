@@ -105,4 +105,5 @@ Every recall target (0.75 to 0.99) is reached on every one of the 60 sets by one
 - `stop_model.bin`, `stop_model_narrow.bin` - learned stop rules used by the search
 - `index/` - the built index for the 20M database (Git LFS)
 - `tools/` - faster build scripts, `split_index.py`, `check_split.py`, `evaluate.py` (optional)
+- `experiments/` - `stopping.py` and `calibrate.py`, the scripts that trained the stop models (scikit-learn boosted trees fitted on traced walks). Kept as a record: they were written for an earlier `vec_db.py` and do not run against this one.
 - `adb_project_generate_dataset.py`, `Project Document.*` - from the course
