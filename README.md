@@ -88,14 +88,15 @@ per query set; the cost column is for q1234.
 | 360 | 0.9208 | 0.8824 | 0.9109 | 58,023 | 0.08 s | 40 MB |
 | 1000 | 0.9610 | 0.9484 | 0.9605 | 97,040 | 0.15 s | 43 MB |
 | 2400 | 0.9854 | 0.9778 | 0.9840 | 166,449 | 0.35 s | 47 MB |
-| 9000 | 0.9958 | 0.9876 | 0.9926 | 305,734 | 0.57 s | 57 MB |
-| 22000 | 0.9962 | 0.9926 | 0.9951 | 459,117 | 0.40 s | 61 MB |
+| 9000 | 0.9960 | 0.9878 | 0.9930 | 311,477 | 0.68 s | 60 MB |
+| 22000 | 0.9976 | 0.9952 | 0.9971 | 560,079 | 0.67 s | 69 MB |
 
-**Score on q1234: 48.76.** Over the 60 query sets the score is 48.61 to 50.40 (mean 48.94).
+**Score on q1234: 48.77.** Over the 60 query sets the score is 48.61 to 50.42 (mean 48.95).
 Every recall target (0.75 to 0.99) is reached on every one of the 60 sets by one of the 7 widths.
 
-- **Widths are picked for other query sets too:** the 6 lower widths give the lowest mean score over the 40 sets used for tuning (all but seeds 2001 to 2020), counting a set that misses a target at one width at the next width that reaches it (as the evaluator does). The last width is picked for safety: at `22000` the lowest recall over the 60 sets is 0.9926 and the mean is 3.7 standard deviations above 0.99.
-- **Time limit:** a query's graph walk stops when its cost (bytes read + distance work, the evaluator's formula) reaches 1,000,000 (`WALK_COST_CAP`). Time follows cost closely, so this caps the time of the hardest queries on any CPU. The slowest query we saw at the final widths was 0.57 s. As a safety net the walk also stops at 2.0 s and the query returns its best answer. Simulating a CPU 5x slower than c7i (time limits divided by 5), some `9000` and `22000` queries reach that stop: mean score 48.95 over the 60 sets, slowest query about 2.1 s, no target missed.
+- **Widths are picked for other query sets too:** the 6 lower widths give the lowest mean score over the 40 sets used for tuning (all but seeds 2001 to 2020), counting a set that misses a target at one width at the next width that reaches it (as the evaluator does). The last width is picked for safety: at `22000` the lowest recall over the 60 sets is 0.9952 and the mean is 7.7 standard deviations above 0.99. From `22000` the search also refines more candidates (3 times the cap, 1.5 times the margin), so a neighbour the walk has scored is rarely dropped before the rerank.
+- **479 more query sets:** made with the course's generator, 299 with other seeds and 180 from other parts of the text file. Every target is reached on all of them: score 47.04 to 50.61 (mean 48.97), lowest recall at `22000` 0.9908. With the earlier settings (cost limit 1,000,000, no wider refinement at `22000`) 5 of them stopped at 0.9886 to 0.9898 and missed 0.99.
+- **Time limit:** a query's graph walk stops when its cost (bytes read + distance work, the evaluator's formula) reaches 1,500,000 (`WALK_COST_CAP`). Time follows cost closely, so this caps the time of the hardest queries on any CPU. The slowest query we saw at the final widths was 0.70 s (0.68 s on the 60 sets). As a safety net the walk also stops at 2.0 s and the query returns its best answer. Simulating a CPU 5x slower than c7i (time limits divided by 5), some `9000` and `22000` queries reach that stop: mean score 48.96 over the 60 sets, slowest query about 2.1 s, no target missed.
 - **No caching:** every query reads what it needs from disk. Nothing is kept on `self` besides the paths.
 - **Built from scratch:** this index was built from the database by the code in this repo (`tools/build_index.py`, which runs the build stages of `vec_db.py` in parallel on up to 64 cores) on AWS c7i.48xlarge in 33 minutes. Builds on two separate c7i.48xlarge machines gave byte-identical files.
 

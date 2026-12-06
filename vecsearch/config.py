@@ -122,6 +122,12 @@ ADAPTIVE_FROM = 1000
 REFINE_MARGIN_LINE = (0.70, 0.12, 0.30, 0.08, 0.12)
 REFINE_CAP_LINE = (0.77, 1500.0, 2000.0, 700.0, 2500.0)   # max candidates refined
 RERANK_MARGIN_LINE = (0.84, 0.02, 0.03, 0.016, 0.02)
+# The widest searches refine more candidates: from L = WIDE_REFINE_FROM the
+# cap and the margin above are multiplied by these. A true neighbour the
+# walk has scored is then rarely left out of the refinement.
+WIDE_REFINE_FROM = 22000
+WIDE_REFINE_CAP = 3.0
+WIDE_REFINE_MARGIN = 1.5
 
 # Time budget of one query (the limit is 3 s): the walk stops at 2.0 s, the
 # refinement and rerank are cut short after 2.3 s.
@@ -130,7 +136,7 @@ FINISH_SECONDS = 2.3
 # The walk also ends once the query's cost reaches this. Query time follows
 # its cost, so this bounds the time the same way on any CPU and the clock
 # deadline above is only a safety net.
-WALK_COST_CAP = 1_000_000
+WALK_COST_CAP = 1_500_000
 
 # ---- build only (work folder files and the navigation code fit) ----
 ADJ_FILE = "adj.i32"                      # plain padded neighbour lists (work folder only)

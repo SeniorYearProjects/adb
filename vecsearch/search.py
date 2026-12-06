@@ -23,7 +23,8 @@ from .config import (ADAPTIVE_FROM, ADJ_SLOTS_FILE, ADJ_SLOT_BYTES, C, DIMENSION
                      SMALL_STOP_EXP, SMALL_STOP_FILE, SMALL_STOP_MISS, SMALL_STOP_REF, STAGE_BYTES_MID,
                      STAGE_BYTES_NARROW, STAGE_BYTES_WIDE, STAGE_GROUP, STAGE_Z_MID, STAGE_Z_NARROW, STAGE_Z_WIDE,
                      STOP_EVERY, STOP_MIN_WIDTH, STOP_MISS, STOP_MISS_EXP, STOP_MODEL_FILE, STOP_MODEL_WIDTH,
-                     STOP_TUNE_MAX_WIDTH, WALK_COST_CAP, WIDE_FROM)
+                     STOP_TUNE_MAX_WIDTH, WALK_COST_CAP, WIDE_FROM, WIDE_REFINE_CAP, WIDE_REFINE_FROM,
+                     WIDE_REFINE_MARGIN)
 from .codes import adc_table, code_scores, decode_codebook, decode_list, gap_decoder, lookup_table
 from .storage import pread
 
@@ -527,14 +528,18 @@ def clip_line(x, x0, y0, slope, lo, hi):
 def adaptive_refine_margin(s10, width):
     if width < ADAPTIVE_FROM:
         return REFINE_MARGIN
-    return clip_line(s10, *REFINE_MARGIN_LINE)
+    margin = clip_line(s10, *REFINE_MARGIN_LINE)
+    return margin * WIDE_REFINE_MARGIN if width >= WIDE_REFINE_FROM else margin
 
 
 def adaptive_refine_cap(s10, width):
     # None (no cap) below ADAPTIVE_FROM
     if width < ADAPTIVE_FROM:
         return None
-    return int(round(clip_line(s10, *REFINE_CAP_LINE)))
+    cap = clip_line(s10, *REFINE_CAP_LINE)
+    if width >= WIDE_REFINE_FROM:
+        cap *= WIDE_REFINE_CAP
+    return int(round(cap))
 
 
 def adaptive_rerank_margin(s10, width):
