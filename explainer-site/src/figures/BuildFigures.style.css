@@ -1,0 +1,161 @@
+/* Shared by the chapter 3 figures (PartitionFigure … ConnectFigure). */
+
+.bf-layout {
+  display: flex;
+  gap: 28px;
+  align-items: flex-start;
+}
+
+.bf-layout.stack {
+  flex-direction: column;
+  gap: 16px;
+  align-items: stretch;
+}
+
+.bf-plot {
+  position: relative;
+  flex: none;
+}
+
+.bf-plot > canvas,
+.bf-plot > svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.bf-side {
+  flex: 1 1 0;
+  min-width: 0;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+
+.bf-label {
+  display: block;
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+
+.bf-block + .bf-block {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.bf-mono {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.bf-big {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 20px;
+  line-height: 1.2;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.bf-muted {
+  color: var(--ink-3);
+}
+
+.bf-tip {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  padding: 4px 8px;
+  background: var(--paper-2);
+  border: 1px solid var(--line-2);
+  border-radius: 3px;
+  font-family: var(--sans);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.bf-tip b {
+  font-family: var(--mono);
+  font-weight: 500;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+/* clickable rows in side panels */
+.bf-rowbtn {
+  appearance: none;
+  display: grid;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  margin: 0 -6px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font: inherit;
+  color: var(--ink-3);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.bf-rowbtn:hover {
+  background: var(--paper-3);
+  color: var(--ink-2);
+}
+
+.bf-rowbtn.on {
+  color: var(--ink);
+}
+
+.bf-rowbtn:focus-visible {
+  outline: 1px solid var(--ink-3);
+  outline-offset: 1px;
+}
+
+.bf-table {
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.bf-table th {
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-3);
+  text-align: right;
+  padding: 0 0 3px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.bf-table td {
+  text-align: right;
+  padding: 2px 0 1px 14px;
+}
+
+.bf-table th:first-child,
+.bf-table td:first-child {
+  text-align: left;
+  padding-left: 0;
+  font-family: var(--sans);
+  color: var(--ink-3);
+}
+
+.bf-table tr.sum td {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
+  color: var(--ink);
+}
