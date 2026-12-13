@@ -1,0 +1,48 @@
+name: Explainer site
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "explainer-site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: explainer-site
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: explainer-site/package-lock.json
+      - run: npm ci
+        working-directory: explainer-site
+      - run: npm run build
+        working-directory: explainer-site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: explainer-site/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
