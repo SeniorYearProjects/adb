@@ -98,7 +98,7 @@ export default function RerankFigure({ n }: { n: string }) {
 
   // ---- layout ----
   const side = W >= 740;
-  const colW = side ? clamp(Math.round(W * 0.33), 300, 344) : W;
+  const colW = side ? clamp(Math.round(W * 0.36), 320, 360) : W;
   const plotW = side ? W - colW - 28 : W;
   const compact = plotW < 520;
   const rankW = compact ? 16 : 22;
@@ -643,16 +643,16 @@ function LadderTable({ stage, L, narrow }: { stage: number; L: RealL; narrow: bo
   const head = { ...cell, fontFamily: "var(--sans)", fontWeight: 400, color: T.ink3, fontSize: 11 };
   const fmtReads = (v: number) => (v < 1 ? v.toFixed(2) : fmt(v, 1));
   return (
-    <div style={{ marginTop: 8, fontVariantNumeric: "tabular-nums" }}>
+    <div style={{ marginTop: 8, fontVariantNumeric: "tabular-nums", overflowX: "auto" }}>
       <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, color: T.ink2 }}>
         <thead>
           <tr>
             <th />
             {!narrow && <th />}
-            <th colSpan={2} style={{ ...head, borderBottom: `1px solid ${T.line}` }}>
+            <th colSpan={2} style={{ ...head, whiteSpace: "normal", borderBottom: `1px solid ${T.line}` }}>
               this query
             </th>
-            <th colSpan={2} style={{ ...head, borderBottom: `1px solid ${T.line}` }}>
+            <th colSpan={2} style={{ ...head, whiteSpace: "normal", borderBottom: `1px solid ${T.line}` }}>
               real, per query, L = {fmt(L)}
             </th>
           </tr>
