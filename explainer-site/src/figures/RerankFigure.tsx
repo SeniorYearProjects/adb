@@ -97,7 +97,7 @@ export default function RerankFigure({ n }: { n: string }) {
   };
 
   // ---- layout ----
-  const side = W >= 780;
+  const side = W >= 740;
   const colW = side ? clamp(Math.round(W * 0.33), 300, 344) : W;
   const plotW = side ? W - colW - 28 : W;
   const compact = plotW < 520;
@@ -276,7 +276,7 @@ export default function RerankFigure({ n }: { n: string }) {
               </g>
             ))}
             <text x={x1} y={axisY + 30} textAnchor="end" fontSize={10.5} fill={T.ink3}>
-              cosine score{zoom > 1.5 ? `, zoomed ×${Math.round(zoom)} on the boundary` : ""}
+              cosine score{zoom > 1.5 ? `, zoomed in ×${Math.round(zoom)}` : ""}
             </text>
           </svg>
 
@@ -493,12 +493,12 @@ function statusText(c: number, t: number): { text: string; color: string } | nul
   const tone = v.verdict[c];
   if (t === LAST) {
     if (tone === "answer") return { text: `row ${fmt(cands[c].row)}`, color: T.red };
-    return { text: c === TWIN_LOSE ? "float32, tie" : SETTLED_BY[DECIDED[c]], color: T.ink4 };
+    return { text: c === TWIN_LOSE ? "tie, higher row" : SETTLED_BY[DECIDED[c]], color: T.ink4 };
   }
   if (DECIDED[c] === 0) return { text: "too far", color: T.ink4 };
   if (t === 0) return null;
   if (DECIDED[c] <= t) {
-    const text = DECIDED[c] === 4 ? (c === TWIN_WIN ? "float32, lower row" : "float32, tie") : SETTLED_BY[DECIDED[c]];
+    const text = DECIDED[c] === 4 ? (c === TWIN_WIN ? "tie, lower row" : "tie, higher row") : SETTLED_BY[DECIDED[c]];
     return { text, color: TONE[tone] === T.ink4 ? T.ink3 : TONE[tone] };
   }
   return { text: "unsure", color: T.ochre };
